@@ -310,7 +310,7 @@ def render_single_short(
         f"fps={SHORT_FPS},format=yuv420p[vout]"
     )
     af = (
-        f"loudnorm=I=-15.0:TP=-1.5:LRA=8,"
+        f"alimiter=limit=0.95,"
         f"afade=t=in:st=0:d={d_a_in:.2f},afade=t=out:st={afade_out_st:.2f}:d={d_a_out:.2f}"
     )
 
