@@ -1,0 +1,179 @@
+name: Su Viet Cartoon Factory (1080p Turbo)
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cartoon-${{ github.event.inputs.episode_name }}
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      episode_name:
+        description: "Ten thu muc tap trong carton/ (vd: Ep01_Bach_Dang_938)"
+        required: true
+        type: string
+        default: "Ep01_Bach_Dang_938"
+      carton_folder_id:
+        description: "Google Drive Folder ID cua carton/ (de trong se dung vars.CARTON_FOLDER_ID hoac secrets.CARTON_FOLDER_ID)"
+        required: false
+        type: string
+        default: ""
+      upload_qc_artifact:
+        description: "Upload QC contact sheet len GitHub Artifact (canh bao: public repo ai cung tai duoc)"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  render-cartoon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache Python packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-3.11-cartoon-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-3.11-cartoon-
+
+      - name: Install system deps (FFmpeg, Cairo, fonts, rclone) & Python deps
+        run: |
+          PKGS=""
+          command -v ffmpeg >/dev/null 2>&1 || PKGS="$PKGS ffmpeg"
+          command -v rclone >/dev/null 2>&1 || PKGS="$PKGS rclone"
+          dpkg -s libcairo2-dev >/dev/null 2>&1 || PKGS="$PKGS libcairo2-dev"
+          dpkg -s pkg-config >/dev/null 2>&1 || PKGS="$PKGS pkg-config"
+          dpkg -s fonts-dejavu-core >/dev/null 2>&1 || PKGS="$PKGS fonts-dejavu-core"
+          dpkg -s fonts-noto-core >/dev/null 2>&1 || PKGS="$PKGS fonts-noto-core"
+          if [ -n "$PKGS" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq $PKGS
+          fi
+          pip install -q -r requirements.txt
+          python3 -c "import cairo, PIL, numpy; print('Cartoon deps OK')"
+
+      - name: Configure rclone & resolve Drive Folder ID
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          INPUT_FOLDER_ID: ${{ github.event.inputs.carton_folder_id }}
+          VAR_FOLDER_ID: ${{ vars.CARTON_FOLDER_ID }}
+          SECRET_FOLDER_ID: ${{ secrets.CARTON_FOLDER_ID }}
+        run: |
+          python3 - << 'EOF'
+          import configparser
+          import os
+          from pathlib import Path
+
+          conf_raw = os.environ.get("RCLONE_CONF", "").strip()
+          if not conf_raw:
+              raise SystemExit(
+                  "ERROR: Missing GitHub Secret RCLONE_CONF! "
+                  "Add it in Settings -> Secrets and variables -> Actions -> Secrets."
+              )
+
+          conf_dir = Path.home() / ".config" / "rclone"
+          conf_dir.mkdir(parents=True, exist_ok=True)
+          conf_path = conf_dir / "rclone.conf"
+          conf_path.write_text(conf_raw + "\n", encoding="utf-8")
+
+          cp = configparser.ConfigParser(interpolation=None)
+          cp.read(conf_path, encoding="utf-8")
+          sections = cp.sections()
+          if not sections:
+              raise SystemExit("ERROR: RCLONE_CONF has no valid remote sections.")
+          if "gdrive" not in cp:
+              cp["gdrive"] = dict(cp[sections[0]])
+              with conf_path.open("w", encoding="utf-8") as f:
+                  cp.write(f)
+          os.chmod(conf_path, 0o600)
+          print("Configured rclone remote alias 'gdrive:' cleanly.")
+
+          folder_id = (
+              os.environ.get("INPUT_FOLDER_ID", "").strip()
+              or os.environ.get("VAR_FOLDER_ID", "").strip()
+              or os.environ.get("SECRET_FOLDER_ID", "").strip()
+          )
+          if not folder_id:
+              raise SystemExit(
+                  "ERROR: Missing CARTON_FOLDER_ID! "
+                  "Provide input 'carton_folder_id', or set CARTON_FOLDER_ID in Repository Variables/Secrets."
+              )
+          print(f"::add-mask::{folder_id}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as envf:
+              envf.write(f"CARTON_FOLDER_ID={folder_id}\n")
+          print("Resolved CARTON_FOLDER_ID safely.")
+          EOF
+
+      - name: Sync Episode Assets & Shared Vocal Foley from Google Drive
+        env:
+          EP: ${{ github.event.inputs.episode_name }}
+        run: |
+          mkdir -p "/tmp/carton_work/${EP}" \
+                   "/tmp/carton_work/Share_SFX_Cartoon/vocal_foley" \
+                   "/tmp/carton_work/demo_03_bach_dang_studio" \
+                   "/tmp/carton_work/demo_02_bach_dang_bo_doi"
+
+          rclone copy "gdrive:${EP}" "/tmp/carton_work/${EP}" \
+            --drive-root-folder-id="${CARTON_FOLDER_ID}" \
+            --include "*.wav" --include "*.png" --include "*.json" \
+            --transfers=8 --retries=5 --low-level-retries=10 --retries-sleep=5s --stats=0
+
+          rclone copy "gdrive:Share_SFX_Cartoon/vocal_foley" "/tmp/carton_work/Share_SFX_Cartoon/vocal_foley" \
+            --drive-root-folder-id="${CARTON_FOLDER_ID}" \
+            --include "*.wav" \
+            --transfers=8 --retries=5 --low-level-retries=10 --retries-sleep=5s --stats=0 || true
+
+          rclone copy "gdrive:demo_03_bach_dang_studio" "/tmp/carton_work/demo_03_bach_dang_studio" \
+            --drive-root-folder-id="${CARTON_FOLDER_ID}" \
+            --include "*.png" \
+            --transfers=8 --retries=5 --low-level-retries=10 --retries-sleep=5s --stats=0 || true
+
+          rclone copy "gdrive:demo_02_bach_dang_bo_doi" "/tmp/carton_work/demo_02_bach_dang_bo_doi" \
+            --drive-root-folder-id="${CARTON_FOLDER_ID}" \
+            --include "*.png" \
+            --transfers=8 --retries=5 --low-level-retries=10 --retries-sleep=5s --stats=0 || true
+
+          EP_DIR="/tmp/carton_work/${EP}"
+          WAV_COUNT=$(find "$EP_DIR" -maxdepth 1 -name "*.wav" | wc -l)
+          PNG_COUNT=$(find "$EP_DIR" -maxdepth 1 -name "*.png" | wc -l)
+          SB_OK=$( [ -f "$EP_DIR/storyboard.json" ] && echo "yes" || echo "no" )
+          echo "Synced ${EP}: wav=${WAV_COUNT}, png=${PNG_COUNT}, storyboard=${SB_OK}"
+
+      - name: Render 1080p Turbo MP4 (Parallel)
+        env:
+          CARTON_DIR: /tmp/carton_work
+          EP_NAME: ${{ github.event.inputs.episode_name }}
+          CI_HEADLESS: "1"
+        run: |
+          python3 su_viet_cartoon_turbo.py
+
+      - name: Upload 1080p MP4 & QC Sheet back to Google Drive
+        env:
+          EP: ${{ github.event.inputs.episode_name }}
+        run: |
+          rclone copy "/tmp/carton_work/${EP}/${EP}_1080p_turbo.mp4" "gdrive:${EP}" \
+            --drive-root-folder-id="${CARTON_FOLDER_ID}" \
+            --retries=5 --retries-sleep=5s --stats=0
+          if [ -f "/tmp/carton_work/${EP}/qc_12scenes.png" ]; then
+            rclone copy "/tmp/carton_work/${EP}/qc_12scenes.png" "gdrive:${EP}" \
+              --drive-root-folder-id="${CARTON_FOLDER_ID}" \
+              --retries=5 --retries-sleep=5s --stats=0
+          fi
+
+      - name: Upload QC Contact Sheet as GitHub Artifact (Optional)
+        if: ${{ inputs.upload_qc_artifact }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qc-${{ github.event.inputs.episode_name }}
+          path: /tmp/carton_work/${{ github.event.inputs.episode_name }}/qc_12scenes.png

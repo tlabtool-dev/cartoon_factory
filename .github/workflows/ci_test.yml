@@ -1,0 +1,42 @@
+name: Cartoon Factory CI Smoke Test
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-smoke-3.11-${{ hashFiles('requirements*.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-smoke-3.11-
+
+      - name: Install ffmpeg, Cairo, fonts & test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libcairo2-dev pkg-config fonts-dejavu-core fonts-noto-core
+          pip install -q -r requirements-dev.txt
+
+      - name: Run pytest suite (Workflow + Security + Cairo + FFmpeg E2E)
+        run: |
+          pytest -v --durations=10
