@@ -1,6 +1,8 @@
+import json
 import pathlib
 import py_compile
 import shutil
+import subprocess
 import sys
 import wave
 
@@ -26,6 +28,7 @@ FORBIDDEN_TOKENS = [
 def _tracked_text_files():
     files = [
         REPO_ROOT / "su_viet_cartoon_turbo.py",
+        REPO_ROOT / "cartoon_shorts.py",
         REPO_ROOT / "README.md",
         REPO_ROOT / "requirements.txt",
         REPO_ROOT / "requirements-dev.txt",
@@ -35,10 +38,11 @@ def _tracked_text_files():
 
 
 def test_python_syntax_compiles(tmp_path):
-    target = REPO_ROOT / "su_viet_cartoon_turbo.py"
-    cfile = tmp_path / "su_viet_cartoon_turbo.pyc"
-    py_compile.compile(str(target), cfile=str(cfile), doraise=True)
-    assert cfile.is_file()
+    for name in ("su_viet_cartoon_turbo.py", "cartoon_shorts.py"):
+        target = REPO_ROOT / name
+        cfile = tmp_path / f"{name}c"
+        py_compile.compile(str(target), cfile=str(cfile), doraise=True)
+        assert cfile.is_file()
 
 
 def test_no_private_ids_or_internal_paths():
@@ -64,7 +68,9 @@ def test_workflows_valid_yaml_and_safe():
             "--drive-shared-with-me" in raw and "--drive-root-folder-id" in raw
         ), f"{yml_path.name} must never combine --drive-shared-with-me with --drive-root-folder-id"
 
-    render_wf = yaml.safe_load((WORKFLOWS_DIR / "su_viet_cartoon_factory.yml").read_text(encoding="utf-8"))
+    render_raw = (WORKFLOWS_DIR / "su_viet_cartoon_factory.yml").read_text(encoding="utf-8")
+    assert "upload-artifact" not in render_raw, "Outputs must go straight to Drive, never GitHub Artifacts"
+    render_wf = yaml.safe_load(render_raw)
     assert "concurrency" in render_wf
     assert render_wf["jobs"]["render-cartoon"]["timeout-minutes"] >= 60
 
@@ -122,3 +128,81 @@ def test_cairo_audio_and_procedural_scenes(tmp_path):
         str(tmp_path),
         str(tmp_path),
     )
+
+
+def test_shorts_selection_and_render(tmp_path):
+    pytest.importorskip("PIL")
+    import cartoon_shorts
+
+    sb = {
+        "episode_id": "Ep01_Test",
+        "title_vi": "Test Episode",
+        "scenes": [
+            {"id": "SCENE_01", "section": "boi_canh", "foley": [{"file": "a.wav", "at": 0.0}], "label_vi": "NĂM 938 — BIỂN ĐÔNG", "stamps": [{"text_vi": "GÁY SỚM!"}]},
+            {"id": "SCENE_02", "section": "boi_canh", "foley": [{"file": "b.wav", "at": 1.0}], "label_vi": "931–937: PHẢN BỘI", "stamps": [{"text_vi": "ĐÂM LÉN!"}]},
+            {"id": "SCENE_03", "section": "boi_canh", "foley": [{"file": "c.wav", "at": 1.0}], "label_vi": "CẦU CỨU NAM HÁN", "stamps": [{"text_vi": "CÕNG RẮN CẮN GÀ NHÀ!"}]},
+            {"id": "SCENE_04", "section": "boi_canh", "foley": [], "label_vi": "THÀNH ĐẠI LA", "stamps": [{"text_vi": "GÕ BAY MÀU!"}]},
+            {"id": "SCENE_05", "section": "dien_bien", "foley": [{"file": "d.wav", "at": 1.0}], "bleep_at": [10.8], "label_vi": "CỬA SÔNG BẠCH ĐẰNG", "stamps": [{"text_vi": "[BÍP!]"}]},
+            {"id": "SCENE_06", "section": "dien_bien", "foley": [], "label_vi": "BÀN CHIẾN THUẬT", "stamps": [{"text_vi": "CHƠI HỆ VẬT LÝ!"}]},
+            {"id": "SCENE_07", "section": "dien_bien", "foley": [{"file": "e.wav", "at": 1.0}], "label_vi": "CẮM CỌC GỖ LIM", "stamps": []},
+            {"id": "SCENE_08", "section": "dien_bien", "foley": [{"file": "f.wav", "at": 1.0}], "label_vi": "THẢ THÍNH — NHỬ ĐỊCH VÀO RỌ", "stamps": [{"text_vi": "LÊU LÊU!"}]},
+            {"id": "SCENE_09", "section": "dien_bien", "foley": [{"file": "g.wav", "at": 1.0}], "screen_shake_at": [8.5], "label_vi": "NƯỚC RÚT — TỚI CÔNG CHUYỆN!", "stamps": [{"text_vi": "XIÊN NHƯ BÚN CHẢ!"}]},
+            {"id": "SCENE_10", "section": "y_nghia", "foley": [], "label_vi": "ĐỘC LẬP TỰ CHỦ", "stamps": [{"text_vi": "ĐỘC LẬP TỰ CHỦ!"}]},
+            {"id": "SCENE_11", "section": "bai_hoc_sach", "foley": [], "label_vi": "3 BÀI HỌC SGK", "stamps": []},
+            {"id": "SCENE_12", "section": "bai_hoc_tra_da", "foley": [], "label_vi": "GÓC TRÀ ĐÁ", "stamps": [{"text_vi": "ĐĂNG KÝ KÊNH NHÁ!"}]},
+        ],
+    }
+    durs = [25.0, 28.0, 42.0, 30.0, 26.0, 38.0, 30.0, 30.0, 65.0, 25.0, 28.0, 40.0]
+    timings = []
+    cur = 0.0
+    for i, sc in enumerate(sb["scenes"]):
+        timings.append({"idx": i, "scene": sc, "start": cur, "dur": durs[i]})
+        cur += durs[i]
+
+    picks5 = cartoon_shorts.select_viral_scenes(sb, timings, count=5)
+    assert len(picks5) == 5
+    assert [p["idx"] for p in picks5] == sorted(p["idx"] for p in picks5)
+    assert all(p["dur"] <= cartoon_shorts.MAX_SHORT_DUR for p in picks5)
+    picked_ids = {p["scene"]["id"] for p in picks5}
+    assert {"SCENE_01", "SCENE_05", "SCENE_08", "SCENE_09"}.issubset(picked_ids)
+
+    picks3 = cartoon_shorts.select_viral_scenes(sb, timings, count=3)
+    assert len(picks3) == 3
+
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        src_mp4 = tmp_path / "full_16x9.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=blue:s=1280x720:r=15:d=1.5",
+                "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+                "-t", "1.5", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", str(src_mp4),
+            ],
+            check=True,
+        )
+        shorts_dir = tmp_path / "Shorts"
+        short_timings = [{"idx": 0, "scene": sb["scenes"][0], "start": 0.0, "dur": 1.4}]
+        out_files = cartoon_shorts.generate_shorts(
+            full_mp4=str(src_mp4),
+            sb=sb,
+            scene_timings=short_timings,
+            out_shorts_dir=str(shorts_dir),
+            count=1,
+            tmp_dir=str(tmp_path / "shorts_tmp"),
+        )
+        assert len(out_files) == 1
+        out_short = pathlib.Path(out_files[0])
+        assert out_short.is_file() and out_short.stat().st_size > 0
+        assert (shorts_dir / "SHORTS_METADATA.txt").is_file()
+
+        probe = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height", "-of", "json", str(out_short),
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
+        )
+        streams = json.loads(probe.stdout)["streams"]
+        assert streams[0]["width"] == 1080
+        assert streams[0]["height"] == 1920

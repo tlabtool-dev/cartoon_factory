@@ -13,6 +13,8 @@ import cairo
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+import cartoon_shorts
+
 # ==============================================================================
 # SU VIET CARTOON ENGINE v3.0 TURBO — 10x Faster Parallel Renderer (~2-3 min)
 # - Renders at crisp 1280x720 @ 15 fps (classic 2D cartoon cadence) -> FFmpeg
@@ -62,6 +64,12 @@ def parse_args(argv=None):
         type=int,
         default=0,
         help="Number of parallel render worker processes (0 = auto up to 4)",
+    )
+    parser.add_argument(
+        "--shorts-count",
+        type=int,
+        default=-1,
+        help="Number of 9:16 Shorts to auto-cut (0=disable, -1=read SHORTS_COUNT env or default 5)",
     )
     parser.add_argument(
         "--test-bench",
@@ -1294,6 +1302,31 @@ def main(argv=None):
         print("[QC] Saved qc_12scenes.png")
     except Exception as e:
         print("[QC NOTE]", e)
+
+    # 4. Auto-cut 3-5 viral 9:16 Shorts directly to out_dir/Shorts/
+    shorts_count = args.shorts_count if args.shorts_count >= 0 else int(os.environ.get("SHORTS_COUNT", "5"))
+    if shorts_count > 0:
+        scene_timings = [
+            {
+                "idx": idx,
+                "scene": sc,
+                "start": max(0.0, offsets[idx] - 0.04),
+                "dur": seg_durs[idx] + 0.12,
+            }
+            for idx, sc in enumerate(sb["scenes"])
+        ]
+        shorts_dir = os.path.join(out_dir, "Shorts")
+        shorts_tmp = os.path.join(tmp_dir, "shorts_tmp")
+        generated_shorts = cartoon_shorts.generate_shorts(
+            full_mp4=out_mp4,
+            sb=sb,
+            scene_timings=scene_timings,
+            out_shorts_dir=shorts_dir,
+            count=shorts_count,
+            font_path=FONT_BOLD,
+            tmp_dir=shorts_tmp,
+        )
+        print(f"[SHORTS] Generated {len(generated_shorts)} vertical Shorts -> {shorts_dir}")
 
 
 if __name__ == "__main__":

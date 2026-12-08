@@ -20,11 +20,16 @@ on:
         required: false
         type: string
         default: ""
-      upload_qc_artifact:
-        description: "Upload QC contact sheet len GitHub Artifact (canh bao: public repo ai cung tai duoc)"
+      shorts_count:
+        description: "So luong video Shorts 9:16 cat tu dong va day thang ve Drive (3-5, mac dinh 5; 0 = tat)"
         required: false
-        type: boolean
-        default: false
+        type: choice
+        default: "5"
+        options:
+          - "5"
+          - "4"
+          - "3"
+          - "0"
 
 jobs:
   render-cartoon:
@@ -150,15 +155,16 @@ jobs:
           SB_OK=$( [ -f "$EP_DIR/storyboard.json" ] && echo "yes" || echo "no" )
           echo "Synced ${EP}: wav=${WAV_COUNT}, png=${PNG_COUNT}, storyboard=${SB_OK}"
 
-      - name: Render 1080p Turbo MP4 (Parallel)
+      - name: Render 1080p Full MP4 + 9:16 Shorts
         env:
           CARTON_DIR: /tmp/carton_work
           EP_NAME: ${{ github.event.inputs.episode_name }}
+          SHORTS_COUNT: ${{ github.event.inputs.shorts_count || '5' }}
           CI_HEADLESS: "1"
         run: |
           python3 su_viet_cartoon_turbo.py
 
-      - name: Upload 1080p MP4 & QC Sheet back to Google Drive
+      - name: Upload Outputs directly to Google Drive (Nothing Stored on GitHub)
         env:
           EP: ${{ github.event.inputs.episode_name }}
         run: |
@@ -170,10 +176,8 @@ jobs:
               --drive-root-folder-id="${CARTON_FOLDER_ID}" \
               --retries=5 --retries-sleep=5s --stats=0
           fi
-
-      - name: Upload QC Contact Sheet as GitHub Artifact (Optional)
-        if: ${{ inputs.upload_qc_artifact }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: qc-${{ github.event.inputs.episode_name }}
-          path: /tmp/carton_work/${{ github.event.inputs.episode_name }}/qc_12scenes.png
+          if [ -d "/tmp/carton_work/${EP}/Shorts" ]; then
+            rclone copy "/tmp/carton_work/${EP}/Shorts" "gdrive:${EP}/Shorts" \
+              --drive-root-folder-id="${CARTON_FOLDER_ID}" \
+              --transfers=4 --retries=5 --retries-sleep=5s --stats=0
+          fi
