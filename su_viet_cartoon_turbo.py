@@ -1,35 +1,30 @@
-import argparse
+import os
+import sys
 import json
 import math
-import os
-import shutil
-import subprocess
-import sys
-import tempfile
 import time
 import wave
+import shutil
+import subprocess
 from concurrent.futures import ProcessPoolExecutor
-
-try:
-    import cairo
-except ImportError:  # Allow validation/metadata tools to import without pycairo
-    cairo = None
 import numpy as np
+import cairo
 from PIL import Image, ImageDraw, ImageFont
 
-import cartoon_declarative
-import cartoon_shorts
-
 # ==============================================================================
-# SỬ VIỆT CARTOON ENGINE v4.0 TURBO HQ — Phòng Lab Tám Chuyện
-# - Modular HQ Puppet Compositor: Share_Core/pictures/{armors,hats,heads,props}
-#   + animated Cairo noodle arms/legs + blinking eyes + WAV RMS lip-sync mouth
-# - Multi-layer Foreground/Background Scenery & Stickers Parallax
-# - Museum-Accurate Bạch Đằng 938 Tactical Map Renderer (6-Prong Ambush)
-# - 100% Original Foley/SFX from Share_SFX_Cartoon (ZERO synthetic foley!)
-# - 4-Core Parallel 720p@15fps -> FFmpeg Lanczos 1080p + 16-Scene QC + Shorts
+# SỬ VIỆT CARTOON ENGINE v5.0 PRO SYNC HQ — Phòng Lab Tám Chuyện
+# - Dedicated Five Dynasties China Map (map_ngu_dai_thap_quoc_938.png)
+# - Clean Historic & Painted Backgrounds (ZERO overlapping scenery props!)
+# - Throne Staging: Emperor Luu Cung seated on throne in S04 & S05
+# - Lined Silver/White Beard + Animated Lip-Sync Mouth DRAWN ABOVE Beard
+# - 180-deg Sword Rotation Fix (pointing outward/upward, never inward!)
+# - Dai Viet Command Tent Generals Council (bg_leu_chi_huy_hq.png)
+# - Realistic 2D Illustrated Bach Dang Tactical Map (map_bach_dang_938_hq.png)
+# - Beat-Synced Audio-Visual Timing (exact WAV segment boundaries)
+# - 4-Core Parallel 720p@15fps -> FFmpeg Lanczos 1080p + 16-Scene QC Sheet
 # ==============================================================================
 
+TEST_MODE = "--test-bench" in sys.argv
 W, H = 1280, 720
 FPS = 15
 SR = 24000
@@ -37,75 +32,27 @@ SR = 24000
 FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-    "C:/Windows/Fonts/arialbd.ttf",
 ]
-FONT_BOLD = next((f for f in FONT_CANDIDATES if os.path.exists(f)), None)
+FONT_BOLD = next((f for f in FONT_CANDIDATES if os.path.exists(f)), FONT_CANDIDATES[0])
 _FONT_CACHE = {}
-
 
 def get_font(size):
     sz = max(10, int(size))
     if sz not in _FONT_CACHE:
-        if FONT_BOLD:
-            _FONT_CACHE[sz] = ImageFont.truetype(FONT_BOLD, sz)
-        else:
-            _FONT_CACHE[sz] = ImageFont.load_default()
+        _FONT_CACHE[sz] = ImageFont.truetype(FONT_BOLD, sz)
     return _FONT_CACHE[sz]
 
-
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="Su Viet Cartoon Engine v4.0 Turbo HQ")
-    parser.add_argument(
-        "--carton-dir",
-        default="",
-        help="Root carton directory containing <ep-name>/storyboard.json",
-    )
-    parser.add_argument(
-        "--ep-name",
-        default="",
-        help="Episode folder name (defaults to EP_NAME env var or Ep01_Bach_Dang_938)",
-    )
-    parser.add_argument(
-        "--workers",
-        type=int,
-        default=0,
-        help="Number of parallel render worker processes (0 = auto up to 4)",
-    )
-    parser.add_argument(
-        "--shorts-count",
-        type=int,
-        default=-1,
-        help="Number of 9:16 Shorts to auto-cut (0=disable, -1=read SHORTS_COUNT env or default 5)",
-    )
-    parser.add_argument(
-        "--qc-only",
-        action="store_true",
-        help="Validate episode and render only QC contact sheet (~30s fast preview)",
-    )
-    parser.add_argument(
-        "--test-bench",
-        action="store_true",
-        help="Run synthetic in-memory CPU benchmark without external assets",
-    )
-    return parser.parse_args(argv)
-
-
 # ---- Global Path Resolver ----
-def resolve_dirs(carton_dir="", ep_name=""):
-    ep_name = ep_name or os.environ.get("EP_NAME", "Ep01_Bach_Dang_938")
+def resolve_dirs():
+    ep_name = os.environ.get("EP_NAME", "Ep01_Bach_Dang_938")
     drive_root = os.environ.get("DRIVE_ROOT", "/content/drive/MyDrive")
-    candidates = [
-        carton_dir,
-        os.environ.get("CARTON_DIR", ""),
-        os.path.join(os.getcwd(), "work"),
-        "/tmp/carton_work",
-        os.path.join(tempfile.gettempdir(), "carton_work"),
-        os.path.join(drive_root, "carton"),
-    ]
     drive_carton = None
-    for c in candidates:
-        if c and os.path.isfile(os.path.join(c, ep_name, "storyboard.json")):
+    for c in [
+        os.environ.get("CARTON_DIR", ""),
+        os.path.join(drive_root, "1. CÁ NHÂN", "carton"),
+        os.path.join(drive_root, "carton"),
+    ]:
+        if c and os.path.exists(os.path.join(c, ep_name, "storyboard.json")):
             drive_carton = c
             break
     if drive_carton is None and os.path.exists(drive_root):
@@ -117,12 +64,63 @@ def resolve_dirs(carton_dir="", ep_name=""):
                 drive_carton = os.path.dirname(root)
                 break
 
+    if drive_carton is None and os.environ.get("CI_HEADLESS") == "1":
+        raise FileNotFoundError(f"CI_HEADLESS: Không thấy {ep_name}/storyboard.json trong {os.environ.get('CARTON_DIR')}")
     if drive_carton is None:
-        checked = [c for c in candidates if c]
-        raise FileNotFoundError(
-            f"Could not find {ep_name}/storyboard.json in any carton directory: {checked}"
-        )
-
+        print("[DRIVE API] Đang tải tài nguyên HQ & Foley gốc từ Google Drive API...")
+        from google.colab import auth
+        from googleapiclient.discovery import build
+        from googleapiclient.http import MediaIoBaseDownload
+        auth.authenticate_user()
+        service = build("drive", "v3")
+        local_carton = "/content/carton_work"
+        os.makedirs(local_carton, exist_ok=True)
+        folder_map = {
+            "Ep01_Bach_Dang_938": "15LugDMDIsfusE0P11JcWM5_qhTW06XC-",
+            "Share_Core/pictures/armors": "1JywsNwBHmGG_lnd9vhxee3nnKHjYqiXK",
+            "Share_Core/pictures/hats": "1-CLgSVXiABoMk1nUH4XBsUfbzuGCGgiv",
+            "Share_Core/pictures/heads": "1tYN1TZ9By3aHuk_LxJJHgEoW0Fgrqu4G",
+            "Share_Core/pictures/props": "1mAedNGKHH83EnZzpP9Ajql41oI8JEx-0",
+            "Share_Core/pictures/backgrounds": "1peCVMym0d0XN3onpj4tGvSPrMYToZBCh",
+            "Share_Core/pictures/scenery": "1DwBbwYEHCaz4aX-uk1F3RCzuPLwrxKd9",
+            "Share_Core/pictures/stickers": "1Fi4pTj_dHlC17hgy8dAbmp6yqlWFCRaF",
+            "Share_SFX_Cartoon/vocal_foley": "1VFtvIRmdeIHqBnPZ4FVqR3E2y7-B7lAW",
+            "Share_SFX_Cartoon/battle_sword_impact": "129OPV7SiJto49455ZpSu6nzJyghrR_Pa",
+            "Share_SFX_Cartoon/cartoon_ui_whoosh": "1WSGLTAaFLNCG5tpU77Nxnp23oXTofJ64",
+            "Share_SFX_Cartoon/water_nature_weather": "1dvIHJ84MktaZ0bB9JBWaYMYPXqQLO9LR",
+            "Share_SFX_Cartoon/music_drum_fanfare": "1EOKloGMWICPckqwy0J75zVxbi8joAfhJ",
+            "Share_SFX_Cartoon/wood_ship_creak": "16A5Xx4pzXSQQMS86eQUsXGICVW01yDGR",
+            "demo_03_bach_dang_studio": "12yora2WynX3zah0_gYG7uh31J0zwhTIf",
+            "demo_02_bach_dang_bo_doi": "1XZKyjfDWSLBldS5KgZotlDA_xaqXGf7w",
+        }
+        for rel_dir, fid in folder_map.items():
+            dst_dir = os.path.join(local_carton, rel_dir)
+            os.makedirs(dst_dir, exist_ok=True)
+            page_token = None
+            while True:
+                res = service.files().list(
+                    q=f"'{fid}' in parents and trashed=false",
+                    fields="nextPageToken, files(id, name, mimeType)", pageSize=100,
+                    pageToken=page_token, supportsAllDrives=True, includeItemsFromAllDrives=True
+                ).execute()
+                for item in res.get("files", []):
+                    if item["mimeType"] == "application/vnd.google-apps.folder":
+                        continue
+                    if not any(item["name"].lower().endswith(ext) for ext in (".wav", ".mp3", ".png", ".jpg", ".jpeg", ".json")):
+                        continue
+                    out_p = os.path.join(dst_dir, item["name"])
+                    if os.path.exists(out_p) and os.path.getsize(out_p) > 0:
+                        continue
+                    req = service.files().get_media(fileId=item["id"], supportsAllDrives=True)
+                    with open(out_p, "wb") as fh:
+                        dl = MediaIoBaseDownload(fh, req)
+                        done = False
+                        while not done:
+                            _, done = dl.next_chunk()
+                page_token = res.get("nextPageToken")
+                if not page_token:
+                    break
+        drive_carton = local_carton
     print(f"[READY] Thư mục làm việc: {drive_carton}")
     ep_dir = os.path.join(drive_carton, ep_name)
     return {
@@ -136,8 +134,6 @@ def resolve_dirs(carton_dir="", ep_name=""):
 # ---- Per-Worker Asset Caches ----
 _ASSETS_DIR = ""
 _EP_DIR = ""
-_CUSTOM_ROLES = {}
-_SCENE_SPECS = {}
 _BG_CACHE = {}
 _SPRITE_RAW_CACHE = {}
 _SPRITE_SIZE_CACHE = {}
@@ -155,72 +151,22 @@ _ASSET_SEARCH_SUBS = [
     "demo_02_bach_dang_bo_doi",
 ]
 
-
-def init_worker(assets_dir, ep_dir, custom_roles=None, scene_specs=None):
-    global _ASSETS_DIR, _EP_DIR, _CUSTOM_ROLES, _SCENE_SPECS
+def init_worker(assets_dir, ep_dir):
+    global _ASSETS_DIR, _EP_DIR
     _ASSETS_DIR = assets_dir
     _EP_DIR = ep_dir
-    _CUSTOM_ROLES = custom_roles or {}
-    _SCENE_SPECS = scene_specs or {}
-
 
 def find_asset_optional(filename):
     if not filename:
         return None
-    if os.path.isabs(filename) and os.path.exists(filename):
-        return filename
-    ep_base = os.path.basename(_EP_DIR) if _EP_DIR else ""
-    ep_assets_rel = os.path.join(ep_base, "assets") if ep_base else ""
-    search_subs = [""] + ([ep_assets_rel, ep_base] if ep_base else []) + _ASSET_SEARCH_SUBS[1:]
-    for sub in search_subs:
+    for sub in _ASSET_SEARCH_SUBS:
         p = os.path.join(_ASSETS_DIR, sub, filename) if sub else os.path.join(_ASSETS_DIR, filename)
         if os.path.exists(p):
             return p
-    if _EP_DIR:
-        for cand in (os.path.join(_EP_DIR, "assets", filename), os.path.join(_EP_DIR, filename)):
-            if os.path.exists(cand):
-                return cand
+    p2 = os.path.join(_EP_DIR, filename)
+    if os.path.exists(p2):
+        return p2
     return None
-
-
-def resolve_audio_path(audio_dir, af):
-    for cand in (
-        os.path.join(audio_dir, af),
-        os.path.join(audio_dir, "voice", af),
-    ):
-        if os.path.isfile(cand):
-            return cand
-    return os.path.join(audio_dir, af)
-
-
-def resolve_foley_path(sfx_root, assets_dir, file_rel, locale="vi"):
-    base = os.path.basename(file_rel)
-    cands = [
-        os.path.join(sfx_root, file_rel),
-        os.path.join(sfx_root, "vocal_foley", base),
-    ]
-    if assets_dir:
-        cands.extend([
-            os.path.join(assets_dir, "Share_Core", "vocal_foley", locale, base),
-            os.path.join(assets_dir, "Share_Core", "vocal_foley", file_rel),
-        ])
-    for cand in cands:
-        if os.path.isfile(cand):
-            return cand
-    return cands[0]
-
-
-def resolve_sfx_path(sfx_root, ep_dir, file_rel):
-    cands = [os.path.join(sfx_root, file_rel)]
-    if ep_dir:
-        cands.extend([
-            os.path.join(ep_dir, "assets", file_rel),
-            os.path.join(ep_dir, file_rel),
-        ])
-    for cand in cands:
-        if os.path.isfile(cand):
-            return cand
-    return cands[0]
 
 def get_bg(filename, crop_margin=0.025, fallback_hex="#FFF8E7"):
     if filename not in _BG_CACHE:
@@ -228,8 +174,10 @@ def get_bg(filename, crop_margin=0.025, fallback_hex="#FFF8E7"):
         if p:
             im = Image.open(p).convert("RGB")
             iw, ih = im.size
-            mx, my = int(iw * crop_margin), int(ih * crop_margin)
-            im = im.crop((mx, my, iw - mx, ih - my)).resize((W, H), Image.LANCZOS)
+            if crop_margin > 0:
+                mx, my = int(iw * crop_margin), int(ih * crop_margin)
+                im = im.crop((mx, my, iw - mx, ih - my))
+            im = im.resize((W, H), Image.LANCZOS)
             _BG_CACHE[filename] = im
         else:
             r, g, b = [int(v * 255) for v in hex_rgb(fallback_hex)]
@@ -244,7 +192,6 @@ def get_sprite_raw(filename):
             return None
         im = Image.open(p).convert("RGBA")
         arr = np.array(im)
-        # If image has opaque near-white background (like ship_warship_2d.png), key it out
         if np.mean(arr[:10, :10, 3]) > 240 and np.mean(arr[:10, :10, :3]) > 235:
             r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
             arr[(r > 238) & (g > 238) & (b > 238), 3] = 0
@@ -317,20 +264,18 @@ def compute_envelope(audio, fps=FPS):
     return np.clip(env / mx, 0.0, 1.0)
 
 def sfx_bleep(dur=0.42, freq=1000, vol=0.22):
-    """Standard 1kHz censor bleep strictly for [BÍP!] comedic moments."""
     n = int(SR * dur); t = np.linspace(0, dur, n, endpoint=False)
     env = np.ones(n); fade = int(SR * 0.015)
     env[:fade] = np.linspace(0, 1, fade); env[-fade:] = np.linspace(1, 0, fade)
     return (np.sin(2 * np.pi * freq * t) * env * vol).astype(np.float32)
 
-def make_subtle_bgm(total_dur, mute_ranges, n_samples=None):
-    """Very light low-level pizzicato bed (0.05 vol) under narration."""
-    n = int(n_samples) if n_samples is not None else int(math.ceil(total_dur * SR))
+def make_subtle_bgm(total_dur, mute_ranges):
+    n = int(SR * total_dur)
     bgm = np.zeros(n, dtype=np.float32)
     beat = 60.0 / 116.0
     pattern = [
         (0.0, 261.63, 0.25), (0.5, 329.63, 0.18), (1.0, 392.00, 0.24), (1.5, 329.63, 0.16),
-        (2.0, 220.00, 0.25), (2.5, 261.63, 0.18), (3.0, 329.63, 0.24), (3.5, 293.66, 0.16),
+        (2.0, 220.00, 0.25), (2.5, 261.63, 0.18), (3.0, 392.00, 0.24), (3.5, 293.66, 0.16),
         (4.0, 174.61, 0.25), (4.5, 220.00, 0.18), (5.0, 261.63, 0.24), (5.5, 220.00, 0.16),
         (6.0, 196.00, 0.25), (6.5, 246.94, 0.18), (7.0, 293.66, 0.24), (7.5, 392.00, 0.18),
     ]
@@ -340,8 +285,6 @@ def make_subtle_bgm(total_dur, mute_ranges, n_samples=None):
             ts = t_bar + b_off * beat
             if ts >= total_dur: break
             i0 = int(ts * SR); nl = min(int(0.24 * SR), n - i0)
-            if i0 >= n or nl <= 0:
-                continue
             tt = np.arange(nl) / SR
             bgm[i0:i0+nl] += (np.sin(2 * np.pi * freq * tt) + 0.22 * np.sin(4 * np.pi * freq * tt)) * np.exp(-tt * 14.0) * (1 - np.exp(-tt * 200)) * amp
         t_bar += bar_dur
@@ -349,9 +292,6 @@ def make_subtle_bgm(total_dur, mute_ranges, n_samples=None):
     for m0, m1 in mute_ranges:
         bgm[max(0, int(m0 * SR)) : min(n, int(m1 * SR))] *= 0.03
     return bgm
-
-
-make_quirky_bgm = make_subtle_bgm
 
 def mix_sfx(track, sfx, t_sec):
     if len(sfx) == 0: return
@@ -395,45 +335,110 @@ def cairo_to_rgb(surface):
     return Image.fromarray(arr[:, :, [2, 1, 0]].copy(), "RGB")
 
 # ==============================================================================
-# HQ MODULAR PUPPET ENGINE (Share_Core/pictures HQ PNGs + Animated Python Limbs)
+# HQ MODULAR PUPPET ENGINE v5.0
+# - Lined Silver/White Beard drawn cleanly UNDER animated lip-sync mouth
+# - Sword rotated 180 deg so hilt is in hand and blade points outward/upward
+# - Distinct purple robe for Kieu Cong Tien & red-bronze armor for Viet generals
 # ==============================================================================
 ROLE_SPEC = {
-    "ngoquyen":      {"armor": "armor_tuong_viet_co_hq.png",    "hat": "hat_mu_tuong_viet_hq.png",  "beard": "beard_quai_non.png", "glasses": None,                 "prop": "prop_kiem_co_hq.png",       "skin": "#F5CBA7", "fallback": "#B03A2E"},
-    "ngoquyen_king": {"armor": "armor_long_bao_vua_hq.png",     "hat": "hat_binh_thien_hq.png",     "beard": "beard_quai_non.png", "glasses": None,                 "prop": "prop_co_ngu_sac_hq.png",    "skin": "#F5CBA7", "fallback": "#D4AC0D"},
-    "hoangthao":     {"armor": "armor_tuong_phuong_bac_hq.png", "hat": "hat_quan_tong_hq.png",      "beard": None,                 "glasses": None,                 "prop": "prop_giao_tua_do_hq.png",   "skin": "#FAD7A0", "fallback": "#C0392B"},
-    "luucung":       {"armor": "armor_long_bao_vua_hq.png",     "hat": "hat_binh_thien_hq.png",     "beard": "beard_dai.png",      "glasses": None,                 "prop": "prop_chieu_chi.png",        "skin": "#F5CBA7", "fallback": "#922B21"},
-    "tieuich":       {"armor": "armor_quan_van_hq.png",         "hat": "hat_canh_chuon_hq.png",     "beard": "beard_dai.png",      "glasses": "glasses_can.png",    "prop": "prop_chieu_chi.png",        "skin": "#FDEBD0", "fallback": "#1F618D"},
-    "kieu":          {"armor": "armor_quan_van_hq.png",         "hat": "hat_canh_chuon_hq.png",     "beard": "beard_ria_mep.png",  "glasses": None,                 "prop": "prop_tui_tien.png",         "skin": "#FDEBD0", "fallback": "#6C3483"},
-    "duong":         {"armor": "armor_tuong_viet_co_hq.png",    "hat": "hat_khan_dong_hq.png",      "beard": "beard_kem.png",      "glasses": None,                 "prop": "prop_khien_go_sat_hq.png",  "skin": "#F5CBA7", "fallback": "#1F618D"},
-    "linh_vn":       {"armor": "armor_linh_dai_viet_hq.png",    "hat": "hat_khan_dong_hq.png",      "beard": None,                 "glasses": None,                 "prop": "prop_cung_ten.png",         "skin": "#F5CBA7", "fallback": "#2874A6"},
-    "linh_han":      {"armor": "armor_tuong_phuong_bac_hq.png", "hat": "hat_quan_nguyen.png",       "beard": None,                 "glasses": None,                 "prop": "prop_giao_tua_do_hq.png",   "skin": "#FAD7A0", "fallback": "#5D6D7E"},
-    "danlang":       {"armor": "armor_nong_dan_ao_nau_hq.png",  "hat": "hat_non_la_hq.png",         "beard": None,                 "glasses": None,                 "prop": "prop_coc_bach_dang_hq.png", "skin": "#F5CBA7", "fallback": "#7D6608"},
-    "host":          {"armor": "armor_nong_dan_ao_nau_hq.png",  "hat": "hat_khan_dong_hq.png",      "beard": None,                 "glasses": "glasses_ram_den.png","prop": "prop_ly_tra_da.png",        "skin": "#F5CBA7", "fallback": "#8E5A2B"},
+    "ngoquyen":      {"armor": "armor_tuong_viet_co_hq.png",    "hat": "hat_mu_tuong_viet_hq.png",  "beard": "beard_quai_non.png", "beard_style": None,     "glasses": None,                 "prop": "prop_kiem_co_hq.png",       "skin": "#F5CBA7", "fallback": "#B03A2E"},
+    "ngoquyen_king": {"armor": "armor_long_bao_vua_hq.png",     "hat": "hat_binh_thien_hq.png",     "beard": "beard_quai_non.png", "beard_style": None,     "glasses": None,                 "prop": "prop_co_ngu_sac_hq.png",    "skin": "#F5CBA7", "fallback": "#D4AC0D"},
+    "tuong_viet":    {"armor": "armor_tuong_phu_viet_hq.png",   "hat": "hat_mu_tuong_viet_hq.png",  "beard": None,                 "beard_style": None,     "glasses": None,                 "prop": "prop_giao_tua_do_hq.png",   "skin": "#F5CBA7", "fallback": "#943126"},
+    "hoangthao":     {"armor": "armor_tuong_phuong_bac_hq.png", "hat": "hat_quan_tong_hq.png",      "beard": None,                 "beard_style": None,     "glasses": None,                 "prop": "prop_kiem_co_hq.png",       "skin": "#FAD7A0", "fallback": "#C0392B"},
+    "luucung":       {"armor": "armor_long_bao_vua_hq.png",     "hat": "hat_binh_thien_hq.png",     "beard": None,                 "beard_style": "silver", "glasses": None,                 "prop": "prop_chieu_chi.png",        "skin": "#F5CBA7", "fallback": "#922B21"},
+    "tieuich":       {"armor": "armor_quan_van_hq.png",         "hat": "hat_canh_chuon_hq.png",     "beard": None,                 "beard_style": "silver", "glasses": "glasses_can.png",    "prop": "prop_chieu_chi.png",        "skin": "#FDEBD0", "fallback": "#1F618D"},
+    "kieu":          {"armor": "armor_kieu_tim_than_hq.png",    "hat": "hat_canh_chuon_hq.png",     "beard": "beard_ria_mep.png",  "beard_style": None,     "glasses": None,                 "prop": "prop_tui_tien.png",         "skin": "#FDEBD0", "fallback": "#6C3483"},
+    "duong":         {"armor": "armor_tuong_phu_viet_hq.png",   "hat": "hat_khan_dong_hq.png",      "beard": "beard_kem.png",      "beard_style": None,     "glasses": None,                 "prop": "prop_khien_go_sat_hq.png",  "skin": "#F5CBA7", "fallback": "#1F618D"},
+    "linh_vn":       {"armor": "armor_linh_dai_viet_hq.png",    "hat": "hat_khan_dong_hq.png",      "beard": None,                 "beard_style": None,     "glasses": None,                 "prop": "prop_cung_ten.png",         "skin": "#F5CBA7", "fallback": "#2874A6"},
+    "linh_han":      {"armor": "armor_tuong_phuong_bac_hq.png", "hat": "hat_quan_nguyen.png",       "beard": None,                 "beard_style": None,     "glasses": None,                 "prop": "prop_giao_tua_do_hq.png",   "skin": "#FAD7A0", "fallback": "#5D6D7E"},
+    "danlang":       {"armor": "armor_nong_dan_ao_nau_hq.png",  "hat": "hat_non_la_hq.png",         "beard": None,                 "beard_style": None,     "glasses": None,                 "prop": "prop_coc_bach_dang_hq.png", "skin": "#F5CBA7", "fallback": "#7D6608"},
+    "host":          {"armor": "armor_nong_dan_ao_nau_hq.png",  "hat": "hat_khan_dong_hq.png",      "beard": None,                 "beard_style": None,     "glasses": "glasses_ram_den.png","prop": "prop_ly_tra_da.png",        "skin": "#F5CBA7", "fallback": "#8E5A2B"},
 }
 
-def paste_hq_character(rgb_img, cx, cy, scale=1.0, role="ngoquyen", mood="smug", talk=0.0, facing=1, t=0.0, dead=False, prop_override=None, show_prop=True, role_spec_override=None):
-    spec = role_spec_override if role_spec_override is not None else ROLE_SPEC.get(role, ROLE_SPEC["ngoquyen"])
-    bounce = -abs(math.sin(t * 14.0)) * 7.0 * min(1.0, talk * 1.5) if not dead else 0.0
+def draw_lined_silver_beard(ctx):
+    """Draws a crisp, recognizable flowing silver-white beard with hair strand lines & mustache,
+    leaving clear room for the animated mouth right beneath the mustache."""
+    ctx.save()
+    # Main flowing beard body (tapered chin beard below mouth)
+    ctx.move_to(-26, -8)
+    ctx.curve_to(-32, 18, -22, 50, 0, 62)
+    ctx.curve_to(22, 50, 32, 18, 26, -8)
+    ctx.curve_to(12, -2, -12, -2, -26, -8)
+    ctx.close_path()
+    ctx.set_source_rgb(0.92, 0.93, 0.95)
+    ctx.fill_preserve()
+    ctx.set_line_width(3.6)
+    ctx.set_source_rgb(0.14, 0.15, 0.18)
+    ctx.stroke()
+
+    # Subtle silver hair strand lines so viewers immediately recognize it as a beard!
+    ctx.set_line_width(2.2)
+    ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+    ctx.set_source_rgba(0.50, 0.53, 0.58, 0.85)
+    for sx, ex, ey in [(-16, -10, 42), (-7, -4, 52), (0, 0, 56), (7, 4, 52), (16, 10, 42)]:
+        ctx.move_to(sx, 6)
+        ctx.curve_to(sx * 0.9, 26, ex * 1.1, ey - 10, ex, ey)
+        ctx.stroke()
+
+    # Crisp upper mustache arches flanking the nose above the mouth
+    ctx.set_source_rgb(0.95, 0.96, 0.98)
+    ctx.move_to(0, -16)
+    ctx.curve_to(-10, -21, -24, -17, -28, -9)
+    ctx.curve_to(-18, -9, -8, -12, 0, -12)
+    ctx.curve_to(8, -12, 18, -9, 28, -9)
+    ctx.curve_to(24, -17, 10, -21, 0, -16)
+    ctx.close_path()
+    ctx.fill_preserve()
+    ctx.set_line_width(2.8)
+    ctx.set_source_rgb(0.14, 0.15, 0.18)
+    ctx.stroke()
+    ctx.restore()
+
+def draw_animated_mouth(ch, mood, talk, dead, y_center=-8):
+    open_h = 4 + talk * 18
+    if dead:
+        ch.set_line_width(4); ch.set_source_rgb(0.08, 0.08, 0.1); ch.move_to(-13, y_center + 2); ch.line_to(13, y_center + 2); ch.stroke()
+        ch.set_source_rgb(0.92, 0.42, 0.48); ch.arc(6, y_center + 8, 6.5, 0, math.pi); ch.fill_preserve(); ch.set_source_rgb(0.08, 0.08, 0.1); ch.set_line_width(3); ch.stroke()
+    elif talk > 0.10 or mood in ("panic", "shout"):
+        mh = max(10, open_h) if mood in ("panic", "shout") else open_h
+        ch.save(); ch.translate(0, y_center); ch.scale(1.0, mh / 14.0); ch.arc(0, 0, 12.5, 0, 2 * math.pi)
+        ch.set_source_rgb(0.58, 0.12, 0.16); ch.fill_preserve()
+        # Small tongue hint when mouth opens wide
+        if mh > 11:
+            ch.set_source_rgb(0.90, 0.42, 0.46)
+            ch.arc(0, 4.5, 6.5, 0, math.pi); ch.fill()
+        ch.set_line_width(3.2); ch.set_source_rgb(0.08, 0.08, 0.1); ch.arc(0, 0, 12.5, 0, 2 * math.pi); ch.stroke(); ch.restore()
+    elif mood == "sad":
+        ch.set_line_width(4); ch.set_source_rgb(0.08, 0.08, 0.1); ch.arc(0, y_center + 10, 10, 1.15 * math.pi, 1.85 * math.pi); ch.stroke()
+    else:
+        ch.set_line_width(3.8); ch.set_source_rgb(0.08, 0.08, 0.1); ch.arc(0, y_center - 3, 11, 0.15 * math.pi, 0.85 * math.pi); ch.stroke()
+
+def paste_hq_character(rgb_img, cx, cy, scale=1.0, role="ngoquyen", mood="smug", talk=0.0, facing=1, t=0.0, dead=False, prop_override=None, show_prop=True, seated=False):
+    spec = ROLE_SPEC.get(role, ROLE_SPEC["ngoquyen"])
+    bounce = -abs(math.sin(t * 14.0)) * (4.0 if seated else 7.0) * min(1.0, talk * 1.5) if not dead else 0.0
     by = cy + bounce
     flip = (facing < 0)
 
-    # 1) Ground shadow + animated noodle legs & back arm (Cairo)
+    # 1) Ground shadow + animated noodle legs & arms (Cairo)
     surf, ctx = new_cairo()
     ctx.save()
     ctx.translate(cx, by); ctx.scale(scale * facing, scale)
-    if not dead:
+    if not dead and not seated:
         ctx.set_source_rgba(0, 0, 0, 0.24)
         ctx.save(); ctx.translate(0, 128); ctx.scale(1.0, 0.22); ctx.arc(0, 0, 58, 0, 2 * math.pi); ctx.fill(); ctx.restore()
-    # Animated legs
-    walk_sw = math.sin(t * 10.0) * 6.0 if (not dead and mood in ("shout", "panic")) else 0.0
-    ctx.set_line_width(9.0); ctx.set_line_cap(cairo.LINE_CAP_ROUND); ctx.set_source_rgb(0.08, 0.08, 0.1)
-    ctx.move_to(-20, 96); ctx.line_to(-24 - walk_sw, 126); ctx.stroke()
-    ctx.move_to(20, 96);  ctx.line_to(24 + walk_sw, 126);  ctx.stroke()
 
-    # Animated noodle arms
-    hand_x, hand_y = 66, 78
+    walk_sw = math.sin(t * 10.0) * 6.0 if (not dead and not seated and mood in ("shout", "panic")) else 0.0
+    ctx.set_line_width(9.0); ctx.set_line_cap(cairo.LINE_CAP_ROUND); ctx.set_source_rgb(0.08, 0.08, 0.1)
+    if seated:
+        ctx.move_to(-22, 92); ctx.line_to(-32, 118); ctx.stroke()
+        ctx.move_to(22, 92);  ctx.line_to(32, 118);  ctx.stroke()
+    else:
+        ctx.move_to(-20, 96); ctx.line_to(-24 - walk_sw, 126); ctx.stroke()
+        ctx.move_to(20, 96);  ctx.line_to(24 + walk_sw, 126);  ctx.stroke()
+
+    hand_x, hand_y = 66, 76
     if mood == "pointing":
-        hand_x, hand_y = 96, 20 + math.sin(t * 10.0) * 5.0
+        hand_x, hand_y = 94, 18 + math.sin(t * 10.0) * 5.0
         ctx.move_to(36, 42); ctx.line_to(hand_x, hand_y); ctx.stroke()
         ctx.move_to(-36, 42); ctx.line_to(-66, 78); ctx.stroke()
     elif mood == "panic":
@@ -442,7 +447,7 @@ def paste_hq_character(rgb_img, cx, cy, scale=1.0, role="ngoquyen", mood="smug",
         ctx.move_to(36, 42); ctx.line_to(hand_x, hand_y); ctx.stroke()
         ctx.move_to(-36, 42); ctx.line_to(-84, -18 - w); ctx.stroke()
     elif mood == "shout":
-        hand_x, hand_y = 88, -10 + math.sin(t * 14.0) * 6.0
+        hand_x, hand_y = 88, -12 + math.sin(t * 14.0) * 6.0
         ctx.move_to(36, 42); ctx.line_to(hand_x, hand_y); ctx.stroke()
         ctx.move_to(-36, 42); ctx.line_to(-70, 68); ctx.stroke()
     elif mood == "thumbsup":
@@ -462,7 +467,7 @@ def paste_hq_character(rgb_img, cx, cy, scale=1.0, role="ngoquyen", mood="smug",
     ctx.restore()
     overlay_cairo_on_rgb(rgb_img, surf)
 
-    # 2) Composite HQ Armor PNG on torso (fallback to Cairo tunic if missing)
+    # 2) Composite HQ Armor PNG on torso
     armor_ok = paste_sprite(rgb_img, spec["armor"], cx, by + 64 * scale, width=116 * scale, flip=flip)
     if not armor_ok:
         s2, c2 = new_cairo()
@@ -472,7 +477,7 @@ def paste_hq_character(rgb_img, cx, cy, scale=1.0, role="ngoquyen", mood="smug",
         c2.set_line_width(5.5); c2.set_source_rgb(0.08, 0.08, 0.1); c2.stroke()
         overlay_cairo_on_rgb(rgb_img, s2)
 
-    # 3) Animated Cartoon Head + Blinking Eyes + WAV Lip-Sync Mouth (Cairo)
+    # 3) Animated Cartoon Head + Eyes + Eyebrows + Optional Lined Silver Beard (Cairo)
     sh, ch = new_cairo()
     ch.save()
     ch.translate(cx, by); ch.scale(scale * facing, scale)
@@ -512,26 +517,25 @@ def paste_hq_character(rgb_img, cx, cy, scale=1.0, role="ngoquyen", mood="smug",
     elif mood == "shout":
         ch.move_to(-26, -52); ch.line_to(-6, -43); ch.stroke(); ch.move_to(6, -43); ch.line_to(26, -52); ch.stroke()
 
-    # Mouth (RMS lip-sync)
-    open_h = 4 + talk * 19
-    if dead:
-        ch.set_line_width(4); ch.set_source_rgb(0.08, 0.08, 0.1); ch.move_to(-13, -6); ch.line_to(13, -6); ch.stroke()
-        ch.set_source_rgb(0.92, 0.42, 0.48); ch.arc(6, 0, 6.5, 0, math.pi); ch.fill_preserve(); ch.set_source_rgb(0.08, 0.08, 0.1); ch.set_line_width(3); ch.stroke()
-    elif talk > 0.11 or mood in ("panic", "shout"):
-        mh = max(11, open_h) if mood in ("panic", "shout") else open_h
-        ch.save(); ch.translate(0, -8); ch.scale(1.0, mh / 14.0); ch.arc(0, 0, 13.5, 0, 2 * math.pi)
-        ch.set_source_rgb(0.55, 0.12, 0.15); ch.fill_preserve(); ch.set_line_width(3.4); ch.set_source_rgb(0.08, 0.08, 0.1); ch.stroke(); ch.restore()
-    elif mood == "sad":
-        ch.set_line_width(4); ch.set_source_rgb(0.08, 0.08, 0.1); ch.arc(0, 2, 11, 1.15 * math.pi, 1.85 * math.pi); ch.stroke()
-    else:
-        ch.set_line_width(4); ch.set_source_rgb(0.08, 0.08, 0.1); ch.arc(0, -12, 12, 0.15 * math.pi, 0.85 * math.pi); ch.stroke()
+    # If silver beard: draw lined silver beard FIRST, then draw animated mouth RIGHT ON TOP so lip-sync is crystal clear!
+    if spec.get("beard_style") == "silver":
+        draw_lined_silver_beard(ch)
+        draw_animated_mouth(ch, mood, talk, dead, y_center=-6)
     ch.restore()
     overlay_cairo_on_rgb(rgb_img, sh)
 
-    # 4) Beard & Glasses PNG overlays
+    # 4) Non-silver Beard PNG overlay (drawn BEFORE mouth so mouth stays visible!)
     if spec.get("beard"):
-        by_off = 2 * scale if "dai" in spec["beard"] else -8 * scale
-        paste_sprite(rgb_img, spec["beard"], cx, by + by_off, width=68 * scale, flip=flip)
+        paste_sprite(rgb_img, spec["beard"], cx, by - 6 * scale, width=66 * scale, flip=flip)
+
+    # Draw mouth ABOVE PNG beard for non-silver roles
+    if spec.get("beard_style") != "silver":
+        sm, cm = new_cairo()
+        cm.save(); cm.translate(cx, by); cm.scale(scale * facing, scale)
+        draw_animated_mouth(cm, mood, talk, dead, y_center=-8)
+        cm.restore()
+        overlay_cairo_on_rgb(rgb_img, sm)
+
     if spec.get("glasses"):
         paste_sprite(rgb_img, spec["glasses"], cx, by - 34 * scale, width=66 * scale, flip=flip)
 
@@ -543,13 +547,20 @@ def paste_hq_character(rgb_img, cx, cy, scale=1.0, role="ngoquyen", mood="smug",
         hat_y = by - (104 * scale if is_tall else 86 * scale)
         paste_sprite(rgb_img, hat_file, cx, hat_y, width=hat_w, flip=flip)
 
-    # 6) HQ Prop PNG in hand
+    # 6) HQ Prop PNG in hand — FIXED 180-deg rotation for sword so blade points outward/upward!
     prop_file = prop_override if prop_override is not None else (spec.get("prop") if show_prop else None)
     if prop_file and not dead:
         px = cx + hand_x * scale * facing
         py = by + hand_y * scale
-        pw = 92 * scale if ("giao" in prop_file or "co_" in prop_file or "coc_" in prop_file) else 66 * scale
-        paste_sprite(rgb_img, prop_file, px, py - 10 * scale, width=pw, flip=flip, angle=(12 * facing if mood == "shout" else 0))
+        is_sword = ("kiem" in prop_file)
+        pw = 96 * scale if ("giao" in prop_file or "co_" in prop_file or "coc_" in prop_file or is_sword) else 66 * scale
+        if is_sword:
+            # Original prop_kiem_co_hq.png has hilt at top-right & tip at bottom-left.
+            # Rotating 180 deg puts hilt at bottom-left (in hand) & tip pointing UP-RIGHT (outward rallying)!
+            base_ang = 180 + (12 * facing if mood == "shout" else 0)
+            paste_sprite(rgb_img, prop_file, px + 18 * scale * facing, py - 24 * scale, width=pw, flip=flip, angle=base_ang)
+        else:
+            paste_sprite(rgb_img, prop_file, px, py - 10 * scale, width=pw, flip=flip, angle=(12 * facing if mood == "shout" else 0))
 
 # ---- Effects, Speech Bubbles, Stamps, Pills ----
 def draw_cartoon_melee_dust(ctx, cx, cy, t, scale=1.0):
@@ -595,7 +606,7 @@ def draw_winter_rain(ctx, t, count=42):
         ctx.move_to(rx, ry); ctx.line_to(rx - 14, ry + 32); ctx.stroke()
     ctx.restore()
 
-def draw_speech_bubble(rgb_img, cx, cy, text, tail_dir="bottom", bg=(255, 255, 255), text_col=(20, 20, 25), font_size=25, scale=1.0):
+def draw_speech_bubble(rgb_img, cx, cy, text, tail_dir="bottom", bg=(255, 255, 255), text_col=(20, 20, 25), font_size=24, scale=1.0):
     if scale <= 0.05: return
     draw = ImageDraw.Draw(rgb_img)
     font = get_font(font_size * scale)
@@ -617,7 +628,7 @@ def draw_speech_bubble(rgb_img, cx, cy, text, tail_dir="bottom", bg=(255, 255, 2
         draw.text((cx - (b[2] - b[0]) / 2, y0 + py + idx * lh - 2), ln, font=font, fill=text_col)
 
 _STAMP_CACHE = {}
-def draw_stamp(rgb_img, cx, cy, text, color=(215, 32, 39), angle=-10, scale=1.0, font_size=56):
+def draw_stamp(rgb_img, cx, cy, text, color=(215, 32, 39), angle=-10, scale=1.0, font_size=54):
     if scale <= 0.05: return
     key = (text, color, angle, font_size)
     if key not in _STAMP_CACHE:
@@ -627,7 +638,7 @@ def draw_stamp(rgb_img, cx, cy, text, color=(215, 32, 39), angle=-10, scale=1.0,
         cw, ch = tw + 96, th + 72
         layer = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
         d = ImageDraw.Draw(layer)
-        d.rounded_rectangle([(cw-tw)//2-28, (ch-th)//2-18, (cw+tw)//2+28, (ch+th)//2+18], radius=16, fill=(255, 255, 255, 240), outline=color + (255,), width=9)
+        d.rounded_rectangle([(cw-tw)//2-28, (ch-th)//2-18, (cw+tw)//2+28, (ch+th)//2+18], radius=16, fill=(255, 255, 255, 242), outline=color + (255,), width=9)
         d.text(((cw - tw) // 2, (ch - th) // 2 - 5), text, font=font, fill=color + (255,))
         _STAMP_CACHE[key] = layer.rotate(angle, resample=Image.BICUBIC, expand=True)
     rot = _STAMP_CACHE[key]
@@ -636,196 +647,204 @@ def draw_stamp(rgb_img, cx, cy, text, color=(215, 32, 39), angle=-10, scale=1.0,
         rot = rot.resize((nw, nh), Image.BILINEAR)
     rgb_img.paste(rot, (int(cx - rot.width / 2), int(cy - rot.height / 2)), rot)
 
-def draw_label_pill(rgb_img, cx, cy, text, bg=(255, 248, 220), text_col=(30, 25, 20), font_size=23):
+def draw_label_pill(rgb_img, cx, cy, text, bg=(255, 248, 220), text_col=(30, 25, 20), font_size=22):
     draw = ImageDraw.Draw(rgb_img)
     font = get_font(font_size)
-    b = draw.textbbox((0, 0), text, font=font); tw, th = b[2] - b[0], b[3] - b[1]
+    lines = text.split("\n")
+    bboxes = [draw.textbbox((0, 0), ln, font=font) for ln in lines]
+    tw = max(b[2] - b[0] for b in bboxes)
+    lh = max(b[3] - b[1] for b in bboxes) + 6
+    th = lh * len(lines)
     x0, y0, x1, y1 = int(cx - tw/2 - 18), int(cy - th/2 - 8), int(cx + tw/2 + 18), int(cy + th/2 + 10)
     draw.rounded_rectangle([x0, y0, x1, y1], radius=12, fill=bg, outline=(25, 25, 30), width=3)
-    draw.text((cx - tw / 2, cy - th / 2 - 2), text, font=font, fill=text_col)
+    for idx, ln in enumerate(lines):
+        b = draw.textbbox((0, 0), ln, font=font)
+        draw.text((cx - (b[2] - b[0]) / 2, y0 + 8 + idx * lh - 2), ln, font=font, fill=text_col)
 
-# ==============================================================================
-# MUSEUM-ACCURATE BẠCH ĐẰNG 938 TACTICAL MAP RENDERER
-# Matches uploaded museum relief map: Cửa Nam Triệu -> Đình Vũ -> Vũ Yên ->
-# Bãi cọc bịt sắt; 4 naval flanks (Sông Giá, Sông Chanh, Sông Cấm, Thượng nguồn);
-# 2 infantry flanks (Thủy Nguyên/Gia Viên/Lương Xâm & Bờ Đông)
-# ==============================================================================
-def draw_arrow(ctx, x0, y0, x1, y1, color=(0.86, 0.14, 0.16), width=12):
+def draw_arrow(ctx, x0, y0, x1, y1, color=(0.86, 0.14, 0.16), width=12, outline=True):
     ctx.save()
-    ctx.set_source_rgba(color[0], color[1], color[2], 0.94)
-    ctx.set_line_width(width); ctx.set_line_cap(cairo.LINE_CAP_ROUND)
-    ctx.move_to(x0, y0); ctx.line_to(x1, y1); ctx.stroke()
     ang = math.atan2(y1 - y0, x1 - x0)
     hl = width * 2.2
+    if outline:
+        ctx.set_source_rgba(1, 1, 1, 0.90)
+        ctx.set_line_width(width + 5); ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+        ctx.move_to(x0, y0); ctx.line_to(x1, y1); ctx.stroke()
+    ctx.set_source_rgba(color[0], color[1], color[2], 0.95)
+    ctx.set_line_width(width); ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+    ctx.move_to(x0, y0); ctx.line_to(x1, y1); ctx.stroke()
     ctx.move_to(x1, y1)
-    ctx.line_to(x1 - hl * math.cos(ang - 0.5), y1 - hl * math.sin(ang - 0.5))
-    ctx.line_to(x1 - hl * math.cos(ang + 0.5), y1 - hl * math.sin(ang + 0.5))
+    ctx.line_to(x1 - hl * math.cos(ang - 0.52), y1 - hl * math.sin(ang - 0.52))
+    ctx.line_to(x1 - hl * math.cos(ang + 0.52), y1 - hl * math.sin(ang + 0.52))
     ctx.close_path(); ctx.fill()
     ctx.restore()
 
+# ==============================================================================
+# REALISTIC 2D ILLUSTRATED BẠCH ĐẰNG 938 TACTICAL MAP RENDERER
+# Uses map_bach_dang_938_hq.png (verified with 100px grid!)
+# ==============================================================================
 def render_bach_dang_museum_map(t, phase="layout", progress=1.0):
-    img = get_bg("bg_ban_do_giay_co.png", fallback_hex="#EAD7B7")
+    img = get_bg("map_bach_dang_938_hq.png", crop_margin=0.0, fallback_hex="#EAD7B7")
     surf, ctx = new_cairo()
 
-    # Land masses (West bank: Thủy Nguyên / Gia Viên / Lương Xâm; East bank: Quảng Yên)
-    ctx.set_source_rgba(0.36, 0.53, 0.30, 0.92)
-    ctx.rectangle(0, 0, W, H); ctx.fill()
+    # Bãi cọc bịt sắt (Red X & wooden stake markers across main channel north-east of Vũ Yên: (555, 315) -> (655, 405))
+    ctx.set_source_rgba(1.0, 0.95, 0.90, 0.92); ctx.set_line_width(8.0)
+    for k in range(7):
+        frac = k / 6.0
+        sx = 565 + 105 * frac
+        sy = 335 + 85 * frac
+        ctx.move_to(sx - 9, sy - 9); ctx.line_to(sx + 9, sy + 9)
+        ctx.move_to(sx + 9, sy - 9); ctx.line_to(sx - 9, sy + 9); ctx.stroke()
+    ctx.set_source_rgb(0.88, 0.12, 0.14); ctx.set_line_width(4.5)
+    for k in range(7):
+        frac = k / 6.0
+        sx = 565 + 105 * frac
+        sy = 335 + 85 * frac
+        ctx.move_to(sx - 9, sy - 9); ctx.line_to(sx + 9, sy + 9)
+        ctx.move_to(sx + 9, sy - 9); ctx.line_to(sx - 9, sy + 9); ctx.stroke()
 
-    # Main Bạch Đằng River & tributaries (blue water)
-    ctx.set_source_rgba(0.24, 0.56, 0.78, 0.96)
-    # Main vertical channel
-    ctx.move_to(560, 0); ctx.line_to(720, 0); ctx.line_to(700, 380); ctx.line_to(890, 520)
-    ctx.line_to(1280, 560); ctx.line_to(1280, 720); ctx.line_to(470, 720); ctx.line_to(520, 420); ctx.close_path(); ctx.fill()
-    # Sông Giá (top-left)
-    ctx.set_line_width(54); ctx.set_line_cap(cairo.LINE_CAP_ROUND)
-    ctx.move_to(240, 20); ctx.curve_to(400, 60, 490, 95, 595, 130); ctx.stroke()
-    # Sông Chanh (top-right)
-    ctx.set_line_width(52)
-    ctx.move_to(1160, 145); ctx.curve_to(960, 145, 820, 140, 685, 145); ctx.stroke()
-    # Sông Cấm / Nam Triệu (mid-left)
-    ctx.set_line_width(48)
-    ctx.move_to(80, 345); ctx.curve_to(260, 375, 420, 425, 565, 455); ctx.stroke()
-
-    # Islands: Vũ Yên & Đình Vũ
-    ctx.set_source_rgba(0.42, 0.58, 0.32, 0.96)
-    ctx.save(); ctx.translate(615, 480); ctx.scale(1.0, 0.72); ctx.arc(0, 0, 56, 0, 2*math.pi); ctx.fill(); ctx.restore()
-    ctx.save(); ctx.translate(745, 610); ctx.scale(1.35, 0.68); ctx.arc(0, 0, 68, 0, 2*math.pi); ctx.fill(); ctx.restore()
-
-    # Bãi cọc bịt sắt (Red X line just north of Vũ Yên)
-    ctx.set_source_rgb(0.85, 0.12, 0.14); ctx.set_line_width(5.0)
-    for sx in range(548, 692, 24):
-        sy = 408
-        ctx.move_to(sx - 8, sy - 8); ctx.line_to(sx + 8, sy + 8)
-        ctx.move_to(sx + 8, sy - 8); ctx.line_to(sx - 8, sy + 8); ctx.stroke()
-
-    # 4 Red Naval Ambush Flanks (animated pulse)
+    # 4 Red Naval Ambush Flanks aligned to 100px grid on map_bach_dang_938_hq.png
     p = min(1.0, progress)
     if phase in ("layout", "pincer", "infantry"):
-        pulse = 1.0 + 0.12 * math.sin(t * 7.0)
-        # 1. Sông Giá
-        draw_arrow(ctx, 330, 48, 330 + 210*p, 48 + 75*p, width=11*pulse)
-        # 2. Sông Chanh
-        draw_arrow(ctx, 980, 145, 980 - 240*p, 145, width=11*pulse)
-        # 3. Thượng nguồn Bạch Đằng (Dương Tam Kha & Ngô Xương Ngập)
-        draw_arrow(ctx, 640, 35, 640, 35 + 195*p, width=13*pulse)
-        # 4. Sông Cấm
-        draw_arrow(ctx, 210, 365, 210 + 255*p, 365 + 75*p, width=11*pulse)
+        pulse = 1.0 + 0.10 * math.sin(t * 7.0)
+        # 1. Sông Giá (top-left tributary: 120,105 -> 310,165)
+        draw_arrow(ctx, 115, 102, 115 + 215*p, 102 + 65*p, width=10*pulse)
+        # 2. Thượng nguồn Bạch Đằng (top-center: 390,35 -> 420,235)
+        draw_arrow(ctx, 395, 35, 395 + 30*p, 35 + 205*p, width=12*pulse)
+        # 3. Sông Chanh (top-right tributary: 960,65 -> 735,310)
+        draw_arrow(ctx, 955, 72, 955 - 215*p, 72 + 230*p, width=10*pulse)
+        # 4. Sông Cấm (mid-left tributary: 85,435 -> 395,385)
+        draw_arrow(ctx, 95, 435, 95 + 295*p, 435 - 48*p, width=10*pulse)
 
-    # 2 Red Infantry Ambush Brackets (West: Gia Viên/Lương Xâm; East bank)
+    # 2 Red Infantry Ambush Brackets (West: Gia Viên/Lương Xâm; East bank: Quảng Yên)
     if phase in ("layout", "infantry"):
-        ctx.set_source_rgba(0.82, 0.12, 0.15, 0.92); ctx.set_line_width(14)
-        # West bank ambush arc
-        ctx.move_to(255, 465); ctx.curve_to(350, 505, 420, 545, 465, 585); ctx.stroke()
-        # East bank ambush arc
-        ctx.move_to(785, 235); ctx.curve_to(755, 310, 755, 370, 775, 430); ctx.stroke()
+        ctx.set_source_rgba(0.86, 0.14, 0.16, 0.92); ctx.set_line_width(12)
+        ctx.move_to(255, 255); ctx.curve_to(310, 315, 345, 395, 365, 475); ctx.stroke()
+        ctx.move_to(545, 195); ctx.curve_to(625, 235, 695, 265, 765, 285); ctx.stroke()
         if phase == "infantry":
-            draw_arrow(ctx, 435, 530, 545, 470, color=(0.95, 0.35, 0.10), width=11)
-            draw_arrow(ctx, 775, 340, 675, 360, color=(0.95, 0.35, 0.10), width=11)
+            draw_arrow(ctx, 320, 370, 465, 345, color=(0.95, 0.35, 0.10), width=10)
+            draw_arrow(ctx, 640, 225, 595, 320, color=(0.95, 0.35, 0.10), width=10)
 
-    # Enemy fleet grey path (from Cửa Nam Triệu -> past stakes -> trapped!)
+    # Enemy fleet dark-slate path (Cửa Nam Triệu -> between Đình Vũ & Vũ Yên -> up Bạch Đằng)
     if phase == "layout":
-        draw_arrow(ctx, 980, 645, 650, 285, color=(0.38, 0.42, 0.48), width=10)
+        draw_arrow(ctx, 1020, 645, 490, 290, color=(0.24, 0.28, 0.34), width=10)
     elif phase == "pincer":
-        draw_arrow(ctx, 640, 265, 640, 405, color=(0.32, 0.35, 0.40), width=10)
+        draw_arrow(ctx, 480, 275, 625, 375, color=(0.24, 0.28, 0.34), width=10)
 
     overlay_cairo_on_rgb(img, surf)
 
     # Ship icons on map
     if phase == "layout":
-        paste_sprite(img, "ship_warship_2d.png", 920 - 110 * min(1.0, t / 18.0), 615 - 95 * min(1.0, t / 18.0), width=115)
+        frac = min(1.0, t / 18.0)
+        paste_sprite(img, "ship_warship_2d.png", 955 - 240 * frac, 625 - 165 * frac, width=115)
     elif phase in ("pincer", "infantry"):
-        for idx, (sx, sy) in enumerate([(625, 330), (665, 385), (595, 405)]):
-            paste_sprite(img, "ship_warship_2d.png", sx + math.sin(t * 14 + idx) * 4, sy, width=95, angle=math.sin(t * 10 + idx) * 14)
-            paste_sprite(img, "sticker_flame.png", sx, sy - 22, width=52)
+        for idx, (sx, sy) in enumerate([(575, 325), (625, 375), (675, 425)]):
+            paste_sprite(img, "ship_warship_2d.png", sx + math.sin(t * 14 + idx) * 4, sy, width=92, angle=math.sin(t * 10 + idx) * 14)
+            paste_sprite(img, "sticker_flame.png", sx, sy - 24, width=50)
 
-    # Crisp Vietnamese map labels
-    draw_label_pill(img, 640, 42, "SA BÀN BẢO TÀNG — TRẬN BẠCH ĐẰNG 938", bg=(255, 243, 176), font_size=24)
-    draw_label_pill(img, 245, 95, "SÔNG GIÁ (Thủy quân)", bg=(255, 224, 224), text_col=(150, 20, 20), font_size=18)
-    draw_label_pill(img, 1020, 105, "SÔNG CHANH (Thủy quân)", bg=(255, 224, 224), text_col=(150, 20, 20), font_size=18)
-    draw_label_pill(img, 215, 315, "SÔNG CẤM (Thủy quân)", bg=(255, 224, 224), text_col=(150, 20, 20), font_size=18)
-    draw_label_pill(img, 265, 565, "GIA VIÊN - LƯƠNG XÂM\n(Bộ binh Đỗ Cảnh Thạc)", bg=(255, 235, 210), text_col=(140, 30, 10), font_size=17)
-    draw_label_pill(img, 965, 335, "BỜ ĐÔNG\n(Bộ binh mai phục)", bg=(255, 235, 210), text_col=(140, 30, 10), font_size=17)
-    draw_label_pill(img, 620, 445, "BÃI CỌC BỊT SẮT", bg=(255, 205, 210), text_col=(175, 15, 15), font_size=18)
-    draw_label_pill(img, 615, 495, "VŨ YÊN", bg=(232, 245, 224), text_col=(30, 60, 25), font_size=15)
-    draw_label_pill(img, 745, 612, "ĐÌNH VŨ", bg=(232, 245, 224), text_col=(30, 60, 25), font_size=16)
-    draw_label_pill(img, 1045, 655, "CỬA NAM TRIỆU (Địch vào)", bg=(220, 235, 248), text_col=(25, 40, 65), font_size=18)
+    # Crisp Vietnamese map labels aligned to 100px grid
+    draw_label_pill(img, 640, 40, "SA BÀN TRẬN BẠCH ĐẰNG 938 — 6 GỌNG KÌM MAI PHỤC", bg=(255, 243, 176), font_size=23)
+    draw_label_pill(img, 175, 165, "SÔNG GIÁ\n(Thủy quân)", bg=(255, 224, 224), text_col=(150, 20, 20), font_size=16)
+    draw_label_pill(img, 1015, 130, "SÔNG CHANH\n(Thủy quân)", bg=(255, 224, 224), text_col=(150, 20, 20), font_size=16)
+    draw_label_pill(img, 165, 375, "SÔNG CẤM\n(Thủy quân)", bg=(255, 224, 224), text_col=(150, 20, 20), font_size=16)
+    draw_label_pill(img, 240, 565, "GIA VIÊN - LƯƠNG XÂM\n(Bộ binh Đỗ Cảnh Thạc)", bg=(255, 235, 210), text_col=(140, 30, 10), font_size=16)
+    draw_label_pill(img, 645, 155, "BỜ ĐÔNG (Dương Tam Kha)", bg=(255, 235, 210), text_col=(140, 30, 10), font_size=16)
+    draw_label_pill(img, 625, 290, "BÃI CỌC BỊT SẮT", bg=(255, 205, 210), text_col=(175, 15, 15), font_size=17)
+    draw_label_pill(img, 545, 420, "ĐẢO VŨ YÊN", bg=(232, 245, 224), text_col=(30, 60, 25), font_size=15)
+    draw_label_pill(img, 885, 455, "ĐÌNH VŨ", bg=(232, 245, 224), text_col=(30, 60, 25), font_size=16)
+    draw_label_pill(img, 1045, 655, "CỬA NAM TRIỆU (Địch vào)", bg=(220, 235, 248), text_col=(25, 40, 65), font_size=17)
     return img
 
 # ==============================================================================
-# 16 DYNAMIC SCENE RENDERERS (Sub-shots change every 8-14s; HQ PNG + Scenery!)
+# 16 DYNAMIC SCENE RENDERERS (v5.0 PRO SYNC — Clean BGs + Exact Beat Timing)
 # ==============================================================================
-def render_s01(t, dur, env):
-    if t < 16.0:
+def render_s01(t, dur, env, beats):
+    if t < 17.8:
         img = get_bg("bg_harbor_rally.png")
-        paste_sprite(img, "scenery_may_trang_hq.png", 260 + (t * 14) % 900, 95, width=210)
-        paste_sprite(img, "scenery_chim_bay.png", 920 - (t * 28) % 850, 145, width=110)
         paste_hq_character(img, 960, 520, scale=1.32, role="hoangthao", mood="pointing" if t < 8.5 else "smug", talk=env if t < 8.5 else 0.0, facing=-1, t=t)
         paste_hq_character(img, 280, 555, scale=0.95, role="linh_han", mood="chill", facing=1, t=t)
         draw_label_pill(img, 245, 52, "NĂM 938 — CỬA BIỂN BẠCH ĐẰNG", bg=(255, 243, 176))
         if 0.4 < t < 8.5:
-            draw_speech_bubble(img, 810, 230, "CHÈO MẠNH TAY LÊN!\nLÀM GỌN TRƯỚC TRƯA\nCÒN UỐNG RƯỢU NHÁ!", scale=ease_out_back((t - 0.4) / 0.25), font_size=24)
+            draw_speech_bubble(img, 795, 225, "CHÈO MẠNH TAY LÊN!\nLÀM GỌN TRƯỚC TRƯA\nCÒN UỐNG RƯỢU NHÁ!", scale=ease_out_back((t - 0.4) / 0.25), font_size=24)
         elif t >= 8.7:
             paste_sprite(img, "sticker_sweat_drop.png", 1045, 365, width=65)
             draw_stamp(img, 620, 250, "VƯỢT MỨC PICKLEBALL!", color=(215, 32, 39), angle=-9, scale=ease_out_back((t - 8.7) / 0.25), font_size=48)
         return img
     else:
-        dt = t - 16.0
+        dt = t - 17.8
+        # Clean background: NO extra scenery_ban_tra_da / scenery_bui_tre covering the art!
         img = get_bg("bg_quan_tra_da.png", fallback_hex="#FFF3D6")
-        paste_sprite(img, "scenery_bui_tre.png", 110, 420, width=240)
-        paste_sprite(img, "scenery_ban_tra_da.png", 640, 565, width=380)
-        paste_hq_character(img, 420, 505, scale=1.22, role="host", mood="thumbsup" if dt > 18.0 else "pointing", talk=env, facing=1, t=t)
-        draw_label_pill(img, 640, 54, "PHÒNG LAB TÁM CHUYỆN — TRẬN BẠCH ĐẰNG 938", bg=(255, 243, 176), font_size=26)
-        if dt > 18.5:
-            draw_speech_bubble(img, 895, 265, "Bạch Đằng sóng vỗ tràn trề\nKèo thơm hóa thối đường về còn đâu!", tail_dir="left", bg=(255, 253, 231), font_size=24, scale=ease_out_back((dt - 18.5) / 0.25))
+        paste_hq_character(img, 360, 515, scale=1.18, role="host", mood="thumbsup" if dt > 17.5 else "pointing", talk=env, facing=1, t=t, seated=True)
+        draw_label_pill(img, 640, 54, "PHÒNG LAB TÁM CHUYỆN — TRẬN BẠCH ĐẰNG 938", bg=(255, 243, 176), font_size=25)
+        if dt > 17.5:
+            draw_speech_bubble(img, 860, 250, "Bạch Đằng sóng vỗ tràn trề\nKèo thơm hóa thối đường về còn đâu!", tail_dir="left", bg=(255, 253, 231), font_size=24, scale=ease_out_back((dt - 17.5) / 0.25))
         return img
 
-def render_s02(t, dur, env):
-    if t < 24.0:
-        img = get_bg("bg_ban_do_giay_co.png")
-        paste_sprite(img, "scenery_may_trang_hq.png", 200 + t * 10, 110, width=180)
-        paste_hq_character(img, 360, 495, scale=1.18, role="duong", mood="thumbsup", facing=1, t=t)
-        paste_hq_character(img, 920, 495, scale=1.18, role="luucung", mood="panic" if t > 12.0 else "smug", facing=-1, t=t)
-        draw_label_pill(img, 640, 52, "CHECK VAR SỬ 931: NGŨ ĐẠI THẬP QUỐC & NAM HÁN", bg=(255, 243, 176), font_size=24)
-        if t > 12.0:
-            paste_sprite(img, "sticker_anger_vein.png", 985, 330, width=70)
-            draw_stamp(img, 640, 265, "931: CHẠY TỤT QUẦN!", color=(215, 32, 39), angle=-8, scale=ease_out_back((t - 12.0) / 0.25), font_size=50)
+def render_s02(t, dur, env, beats):
+    if t < 29.6:
+        # Dedicated Fragmented Five Dynasties China Map (verified with 100px grid!)
+        img = get_bg("map_ngu_dai_thap_quoc_938.png", crop_margin=0.0)
+        surf, ctx = new_cairo()
+        # Animated arrows showing 930-931 Southern Han invasion & retreat from Guangzhou -> Giao Chau
+        if t > 11.0:
+            p_att = ease_out_cubic(min(1.0, (t - 11.0) / 4.5))
+            draw_arrow(ctx, 735, 560, 735 - 220 * p_att, 560 + 55 * p_att, color=(0.82, 0.16, 0.18), width=10)
+        if t > 17.5:
+            p_ret = ease_out_cubic(min(1.0, (t - 17.5) / 4.0))
+            draw_arrow(ctx, 515, 600, 515 + 210 * p_ret, 600 - 50 * p_ret, color=(0.15, 0.58, 0.28), width=11)
+        overlay_cairo_on_rgb(img, surf)
+
+        draw_label_pill(img, 640, 42, "TRUNG QUỐC THỜI NGŨ ĐẠI THẬP QUỐC (CÁT CỨ) & NAM HÁN", bg=(255, 243, 176), font_size=23)
+        # Territory labels aligned to 100px grid
+        draw_label_pill(img, 600, 210, "HẬU TẤN", bg=(255, 245, 200), font_size=18)
+        draw_label_pill(img, 465, 360, "HẬU THỤC", bg=(220, 245, 215), font_size=16)
+        draw_label_pill(img, 655, 385, "SỞ", bg=(240, 225, 250), font_size=17)
+        draw_label_pill(img, 800, 365, "NAM ĐƯỜNG", bg=(210, 242, 248), font_size=16)
+        draw_label_pill(img, 920, 415, "NGÔ VIỆT", bg=(255, 232, 205), font_size=15)
+        draw_label_pill(img, 865, 485, "MÂN", bg=(255, 222, 235), font_size=15)
+        draw_label_pill(img, 705, 535, "NAM HÁN (Quảng Châu)", bg=(255, 195, 195), text_col=(155, 15, 15), font_size=20)
+        draw_label_pill(img, 465, 645, "GIAO CHÂU (ĐẠI VIỆT)", bg=(200, 242, 205), text_col=(15, 95, 30), font_size=19)
+
+        if t > 18.5:
+            draw_stamp(img, 640, 290, "931: CHẠY TỤT QUẦN!", color=(215, 32, 39), angle=-8, scale=ease_out_back((t - 18.5) / 0.25), font_size=48)
         return img
     else:
-        dt = t - 24.0
+        dt = t - 29.6
         img = get_bg("bg_cung_dien_trieu_dinh.png")
-        paste_hq_character(img, 640, 490, scale=1.38, role="luucung", mood="pointing", talk=env if dt < 16.0 else 0.0, facing=-1, t=t)
-        draw_label_pill(img, 310, 52, "HOÀNG ĐẾ NAM HÁN LƯU CUNG (QUẢNG CHÂU)", bg=(255, 224, 224), text_col=(145, 20, 20))
-        if 2.0 < dt < 18.0:
-            draw_speech_bubble(img, 325, 235, "Bảy năm ôm hận...\nNay cơ hội nuốt trọn\nGiao Châu đã tới!", tail_dir="right", bg=(255, 248, 220), font_size=24, scale=ease_out_back((dt - 2.0) / 0.25))
+        # Emperor Luu Cung seated on the golden throne!
+        paste_hq_character(img, 640, 415, scale=1.22, role="luucung", mood="pointing", talk=env if dt < 20.0 else 0.0, facing=-1, t=t, seated=True)
+        paste_sprite(img, "sticker_anger_vein.png", 705, 275, width=65)
+        draw_label_pill(img, 340, 52, "HOÀNG ĐẾ NAM HÁN LƯU CUNG (QUẢNG CHÂU)", bg=(255, 224, 224), text_col=(145, 20, 20))
+        if 1.5 < dt < 20.0:
+            draw_speech_bubble(img, 310, 235, "Bảy năm ôm hận...\nNay cơ hội nuốt trọn\nGiao Châu đã tới!", tail_dir="right", bg=(255, 248, 220), font_size=23, scale=ease_out_back((dt - 1.5) / 0.25))
         return img
 
-def render_s03(t, dur, env):
+def render_s03(t, dur, env, beats):
+    # Clean village background: NO scenery_nui_xa or scenery_bui_tre covering the art!
     img = get_bg("bg_lang_que_vn.png")
-    paste_sprite(img, "scenery_nui_xa.png", 640, 290, width=960)
-    paste_sprite(img, "scenery_bui_tre.png", 115, 470, width=210)
-    paste_hq_character(img, 320, 485, scale=1.18, role="duong", mood="chill", facing=1, t=t, dead=t > 15.2)
-    paste_hq_character(img, 650, 490, scale=1.20, role="kieu", mood="smug", facing=-1, t=t)
-    if t >= 20.5:
-        paste_hq_character(img, 1005, 495, scale=1.15, role="danlang", mood="panic", talk=env, facing=-1, t=t)
-        paste_sprite(img, "sticker_question.png", 1005, 315, width=72)
+    paste_hq_character(img, 330, 505, scale=1.18, role="duong", mood="chill", facing=1, t=t, dead=t > 15.2)
+    paste_hq_character(img, 650, 510, scale=1.20, role="kieu", mood="smug", facing=-1, t=t)
+    if t >= 22.0:
+        paste_hq_character(img, 1005, 515, scale=1.15, role="danlang", mood="panic", talk=env, facing=-1, t=t)
+        paste_sprite(img, "sticker_question.png", 1005, 335, width=72)
     draw_label_pill(img, 640, 52, "NĂM 937: PHẢN ĐỒ KIỀU CÔNG TIỄN ĐÂM LÉN CHA NUÔI", bg=(255, 205, 210), text_col=(150, 20, 20), font_size=24)
-    if 15.2 <= t < 20.5:
+    if 15.2 <= t < 22.0:
         draw_stamp(img, 485, 285, "ĐÂM LÉN!", color=(215, 32, 39), angle=-12, scale=ease_out_back((t - 15.2) / 0.25))
-    if t >= 21.0:
-        draw_speech_bubble(img, 955, 225, "ỦA? CÁI GÌ DẬY\nCHA NỘI?!", bg=(255, 253, 231), font_size=25, scale=ease_out_back((t - 21.0) / 0.25))
+    if t >= 22.6:
+        draw_speech_bubble(img, 955, 230, "ỦA? CÁI GÌ DẬY\nCHA NỘI?!", bg=(255, 253, 231), font_size=25, scale=ease_out_back((t - 22.6) / 0.25))
     return img
 
-def render_s04(t, dur, env):
-    if t < 31.0:
-        img = get_bg("bg_kieu_betrayal.png")
-        paste_hq_character(img, 330, 515, scale=1.22, role="kieu", mood="panic", talk=env if 12.0 < t < 28.0 else 0.0, facing=1, t=t)
-        paste_hq_character(img, 935, 505, scale=1.28, role="luucung", mood="smug", facing=-1, t=t)
+def render_s04(t, dur, env, beats):
+    if t < 31.2:
+        # Replaced bg_kieu_betrayal.png (which had baked-in duplicate figures) with clean palace throne room!
+        img = get_bg("bg_cung_dien_trieu_dinh.png")
+        paste_hq_character(img, 640, 410, scale=1.18, role="luucung", mood="smug", talk=env if t > 28.0 else 0.0, facing=-1, t=t, seated=True)
+        paste_hq_character(img, 305, 525, scale=1.22, role="kieu", mood="panic", talk=env if 12.0 < t < 28.0 else 0.0, facing=1, t=t)
         draw_label_pill(img, 340, 52, "TRIỀU ĐÌNH NAM HÁN — CÕNG RẮN CẮN GÀ NHÀ", bg=(255, 243, 176))
         if 12.5 < t < 28.5:
-            draw_speech_bubble(img, 420, 215, "XIN ĐẠI VƯƠNG CỨU THẦN!\nGIAO CHÂU NÀY THẦN\nXIN DÂNG HAI TAY Ạ!", bg=(245, 238, 255), font_size=23, scale=ease_out_back((t - 12.5) / 0.25))
+            draw_speech_bubble(img, 345, 235, "XIN ĐẠI VƯƠNG CỨU THẦN!\nGIAO CHÂU NÀY THẦN\nXIN DÂNG HAI TAY Ạ!", bg=(245, 238, 255), font_size=22, scale=ease_out_back((t - 12.5) / 0.25))
         return img
     else:
-        dt = t - 31.0
+        dt = t - 31.2
         img = get_bg("map_vietnam_938.png")
         surf, ctx = new_cairo()
         pts = [(1155, 255), (1020, 355), (890, 390), (785, 355)]
@@ -846,85 +865,85 @@ def render_s04(t, dur, env):
         draw_stamp(img, 640, 345, "CÕNG RẮN CẮN GÀ NHÀ!", color=(215, 32, 39), angle=-7, scale=ease_out_back(dt / 0.28), font_size=50)
         return img
 
-def render_s05(t, dur, env):
-    if t < 60.0:
+def render_s05(t, dur, env, beats):
+    cut1 = beats[1] if len(beats) > 1 else 60.0
+    if t < cut1:
         img = get_bg("bg_cung_dien_trieu_dinh.png")
-        surf, ctx = new_cairo()
-        if t > 20.0:
-            draw_winter_rain(ctx, t, count=36)
-        overlay_cairo_on_rgb(img, surf)
-        if t > 20.0:
-            paste_sprite(img, "scenery_may_den_sam_set.png", 260, 120, width=230)
-            paste_sprite(img, "scenery_may_den_sam_set.png", 1020, 120, width=230)
-        paste_hq_character(img, 360, 505, scale=1.28, role="tieuich", mood="pointing" if t > 18.0 else "chill", talk=env if 18.0 < t < 51.0 else 0.0, facing=1, t=t)
-        paste_hq_character(img, 930, 505, scale=1.28, role="hoangthao", mood="smug", facing=-1, t=t)
-        draw_label_pill(img, 640, 52, "LÃO QUÂN SƯ TIÊU ÍCH CẢNH BÁO MƯA DẦM GIÓ BẤC", bg=(202, 240, 248), font_size=24)
-        if 19.0 < t < 51.0:
-            draw_speech_bubble(img, 540, 225, "Cuối đông mưa dầm tầm tã,\ncon nước Bạch Đằng hiểm trở!\nChớ khinh suất trước Ngô Quyền!", tail_dir="bottom", bg=(255, 253, 231), font_size=23, scale=ease_out_back((t - 19.0) / 0.25))
+        # Emperor Luu Cung seated on the throne in the center!
+        paste_hq_character(img, 640, 405, scale=1.12, role="luucung", mood="smug", talk=0.0, facing=-1, t=t, seated=True)
+        # Elder advisor Tieu Ich (lined silver beard + animated mouth ABOVE beard!) reporting on the left
+        paste_hq_character(img, 290, 520, scale=1.22, role="tieuich", mood="pointing" if t > 18.0 else "chill", talk=env if 18.0 < t < 52.0 else 0.0, facing=1, t=t)
+        # Prince Hoang Thao standing on the right
+        paste_hq_character(img, 985, 520, scale=1.24, role="hoangthao", mood="smug", talk=0.0, facing=-1, t=t)
+        draw_label_pill(img, 640, 52, "LÃO QUÂN SƯ TIÊU ÍCH CAN GIÁN TRƯỚC NGAI VÀNG LƯU CUNG", bg=(202, 240, 248), font_size=23)
+        if 18.5 < t < 52.0:
+            draw_speech_bubble(img, 365, 215, "Cuối đông mưa dầm tầm tã,\ncon nước Bạch Đằng hiểm trở!\nChớ khinh suất trước Ngô Quyền!", tail_dir="bottom", bg=(255, 253, 231), font_size=21, scale=ease_out_back((t - 18.5) / 0.25))
         return img
     else:
-        dt = t - 60.0
+        dt = t - cut1
         img = get_bg("bg_comic_radial_red.png", fallback_hex="#FF595E")
-        paste_hq_character(img, 640 + math.sin(dt * 55) * 7, 485, scale=1.85, role="hoangthao", mood="shout", talk=env if dt < 16.0 else 0.0, facing=-1, t=t)
+        paste_hq_character(img, 640 + math.sin(dt * 55) * 7, 485, scale=1.78, role="hoangthao", mood="shout", talk=env if dt < 17.0 else 0.0, facing=-1, t=t)
         paste_sprite(img, "sticker_anger_vein.png", 765, 265, width=95)
-        if dt < 3.5:
-            draw_stamp(img, 640, 165, "ÔNG IM [BÍP!] CÁI MỒM ĐI!", color=(20, 20, 25), angle=-5, scale=ease_out_back(dt / 0.20), font_size=50)
+        if dt < 3.8:
+            draw_stamp(img, 640, 160, "ÔNG IM [BÍP!] CÁI MỒM ĐI!", color=(20, 20, 25), angle=-5, scale=ease_out_back(dt / 0.20), font_size=48)
         else:
-            draw_speech_bubble(img, 955, 210, "GIÓ ĐÔNG BẮC THUẬN BUỒM!\nKHỞI HÀNH NGAY!", tail_dir="left", bg=(255, 249, 196), font_size=25, scale=ease_out_back((dt - 3.5) / 0.25))
+            draw_speech_bubble(img, 955, 210, "GIÓ ĐÔNG BẮC THUẬN BUỒM!\nKHỞI HÀNH NGAY!", tail_dir="left", bg=(255, 249, 196), font_size=24, scale=ease_out_back((dt - 3.8) / 0.25))
         return img
 
-def render_s06(t, dur, env):
-    if t < 26.0:
-        img = get_bg("thanh_dai_la.jpg")
-        paste_sprite(img, "scenery_cong_thanh.png", 640, 390, width=520)
-        paste_sprite(img, "scenery_ngua_chien.png", 210, 555, width=210)
-        if t < 11.5:
-            paste_hq_character(img, 395, 510, scale=1.26, role="ngoquyen", mood="shout", talk=env, facing=1, t=t)
-            paste_hq_character(img, 865, 525, scale=1.18, role="kieu", mood="panic", facing=-1, t=t)
-        elif t < 16.5:
+def render_s06(t, dur, env, beats):
+    cut1 = beats[1] if len(beats) > 1 else 33.9
+    if t < cut1:
+        # Clean historic Dai La Citadel background — ZERO scenery_cong_thanh or horse covering the monument!
+        img = get_bg("thanh_dai_la.jpg", crop_margin=0.0)
+        if t < 22.0:
+            paste_hq_character(img, 385, 520, scale=1.24, role="ngoquyen", mood="shout" if t > 12.0 else "pointing", talk=env if 12.0 < t < 22.0 else 0.0, facing=1, t=t)
+            paste_hq_character(img, 885, 530, scale=1.18, role="kieu", mood="panic", talk=0.0, facing=-1, t=t)
+            if 12.0 < t < 22.0:
+                draw_speech_bubble(img, 540, 225, "KẺ PHẢN ĐỒ CÕNG RẮN CẮN GÀ NHÀ!\nBẮT XỬ TRẢM NGAY TRƯỚC CỔNG THÀNH!", tail_dir="bottom", bg=(255, 253, 231), font_size=21, scale=ease_out_back((t - 12.0) / 0.25))
+        elif t < 26.8:
             surf, ctx = new_cairo()
-            draw_cartoon_melee_dust(ctx, 640, 470, t, scale=1.9)
+            draw_cartoon_melee_dust(ctx, 640, 470, t, scale=1.85)
             overlay_cairo_on_rgb(img, surf)
-            paste_sprite(img, "sticker_fight_cloud.png", 640, 455, width=320)
+            paste_sprite(img, "sticker_fight_cloud.png", 640, 455, width=300)
             draw_stamp(img, 640, 210, "THẦN TỐC XỬ GỌN!", color=(230, 80, 20), angle=-7, font_size=54)
         else:
-            paste_hq_character(img, 405, 515, scale=1.26, role="ngoquyen", mood="thumbsup", facing=1, t=t)
-            paste_hq_character(img, 865, 555, scale=1.15, role="kieu", mood="smug", dead=True, t=t)
-            draw_stamp(img, 865, 295, "XIN VĨNH BIỆT CỤ!", color=(215, 32, 39), angle=9, scale=ease_out_back((t - 16.5) / 0.25), font_size=46)
+            paste_hq_character(img, 395, 520, scale=1.24, role="ngoquyen", mood="thumbsup", talk=0.0, facing=1, t=t)
+            paste_hq_character(img, 885, 555, scale=1.15, role="kieu", mood="smug", dead=True, t=t)
+            draw_stamp(img, 885, 295, "XIN VĨNH BIỆT CỤ!", color=(215, 32, 39), angle=9, scale=ease_out_back((t - 26.8) / 0.25), font_size=44)
         draw_label_pill(img, 310, 52, "ÁI CHÂU → THÀNH ĐẠI LA (ĐÁNH PHỦ ĐẦU)", bg=(255, 243, 176))
         return img
     else:
-        dt = t - 26.0
+        dt = t - cut1
         img = get_bg("bg_comic_halftone_blue.png", fallback_hex="#264653")
-        paste_hq_character(img, 640 + math.sin(dt * 45) * 6, 495, scale=1.72, role="hoangthao", mood="panic", talk=env, facing=1, t=t)
+        paste_hq_character(img, 640 + math.sin(dt * 45) * 6, 495, scale=1.70, role="hoangthao", mood="panic", talk=env if dt > 8.0 else 0.0, facing=1, t=t)
         paste_sprite(img, "sticker_exclamation.png", 455, 250, width=90)
         paste_sprite(img, "sticker_sweat_drop.png", 780, 285, width=85)
-        draw_speech_bubble(img, 945, 210, "NỘI ỨNG TOANG RỒI?!\nCÁI QUÁI GÌ THẾ NÀY?!", tail_dir="left", bg=(255, 249, 196), font_size=24, scale=ease_out_back(dt / 0.25))
+        if dt > 8.0:
+            draw_speech_bubble(img, 945, 210, "NỘI ỨNG TOANG RỒI?!\nCÁI QUÁI GÌ THẾ NÀY?!", tail_dir="left", bg=(255, 249, 196), font_size=24, scale=ease_out_back((dt - 8.0) / 0.25))
         return img
 
-def render_s07(t, dur, env):
-    # NO bg_ngo_quyen_strategy.png! 100% dynamic animated weather + tide + Ngo Quyen HQ puppet!
-    if t < 24.0:
+def render_s07(t, dur, env, beats):
+    # Exact 3-part sync: s07a (weather + tide), s07b (generals council + Central cameo), s07c (Ngo Quyen Northern voice strategy)
+    cut_tent = beats[1] if len(beats) > 1 else 39.14
+    cut_ngo  = beats[2] if len(beats) > 2 else 59.99
+    if t < cut_tent * 0.5:
         img = get_bg("bg_bo_song_bien.png")
         surf, ctx = new_cairo()
-        draw_winter_rain(ctx, t, count=38)
-        # Animated Northeast Monsoon Wind arrows
+        draw_winter_rain(ctx, t, count=36)
         ctx.set_source_rgba(0.95, 0.98, 1.0, 0.85); ctx.set_line_width(7.0)
         for wy in [180, 275, 370]:
             wx = 1120 - ((t * 260 + wy) % 980)
             ctx.move_to(wx + 120, wy); ctx.line_to(wx, wy + 25); ctx.stroke()
         overlay_cairo_on_rgb(img, surf)
-        paste_sprite(img, "scenery_may_den_sam_set.png", 980, 120, width=260)
         paste_sprite(img, "ship_warship_2d.png", 940 - (t * 28) % 520, 485, width=230)
         draw_label_pill(img, 640, 52, "BÍ MẬT THỜI TIẾT: GIÓ MÙA ĐÔNG BẮC (THÁNG 11–12/938)", bg=(202, 240, 248), font_size=24)
-        draw_speech_bubble(img, 320, 235, "Tại sao đánh mùa đông?\nGió mùa Đông Bắc đẩy tàu\nNam Hán xuôi thẳng cửa biển!", bg=(255, 253, 231), font_size=22)
+        draw_speech_bubble(img, 325, 235, "Tại sao đánh mùa đông?\nGió mùa Đông Bắc đẩy tàu\nNam Hán xuôi thẳng cửa biển!", bg=(255, 253, 231), font_size=22)
         return img
-    elif t < 44.0:
-        dt = t - 24.0
+    elif t < cut_tent:
+        dt = t - cut_tent * 0.5
         surf, ctx = new_cairo()
         ctx.set_source_rgb(*hex_rgb("#BDE0FE")); ctx.rectangle(0, 0, W, H); ctx.fill()
         ctx.set_source_rgb(*hex_rgb("#7F5539")); ctx.rectangle(0, 560, W, 160); ctx.fill()
-        # Tide wave sine animation (3-4m diurnal tide)
         tide_h = math.sin(dt * 0.7) * 0.5 + 0.5
         wy = 490 - 210 * tide_h
         ctx.set_source_rgba(0.12, 0.52, 0.88, 0.72)
@@ -933,62 +952,67 @@ def render_s07(t, dur, env):
             ctx.line_to(x, wy + math.sin(x * 0.02 + t * 4.5) * 8)
         ctx.line_to(W, 560); ctx.line_to(0, 560); ctx.close_path(); ctx.fill()
         img = cairo_to_rgb(surf)
-        paste_sprite(img, "scenery_mat_troi_hq.png", 180, 130, width=130)
-        paste_sprite(img, "scenery_mat_trang.png", 1090, 130, width=120)
         draw_label_pill(img, 640, 54, "CHẾ ĐỘ NHẬT TRIỀU BẠCH ĐẰNG: 1 CHU KỲ/NGÀY — CHÊNH 3 ĐẾN 4 MÉT!", bg=(255, 243, 176), font_size=23)
         draw_label_pill(img, 640, int(wy) - 28, "TRIỀU CƯỜNG (NGẬP CỌC)" if tide_h > 0.5 else "TRIỀU KỆT (LỘ RỪNG CỌC!)", bg=(255, 205, 210) if tide_h <= 0.5 else (202, 240, 248), font_size=22)
         return img
     else:
-        dt = t - 44.0
-        img = get_bg("bg_chien_truong_doi_nui.png")
-        paste_sprite(img, "scenery_leu_trai.png", 190, 470, width=270)
-        paste_sprite(img, "scenery_bui_co.png", 1110, 625, width=220)
-        paste_hq_character(img, 420, 505, scale=1.35, role="ngoquyen", mood="pointing", talk=env, facing=1, t=t)
-        paste_hq_character(img, 920, 515, scale=1.12, role="duong", mood="chill", facing=-1, t=t)
-        paste_sprite(img, "sticker_lightbulb.png", 420, 275, width=85)
-        draw_label_pill(img, 640, 52, "DIỆU KẾ NGÔ QUYỀN — DÙNG THIÊN NHIÊN LÀM VŨ KHÍ!", bg=(255, 243, 176), font_size=24)
-        draw_speech_bubble(img, 760, 215, "Đóng cọc gỗ lim bịt sắt!\nTriều lên dụ địch vào,\nTriều rút khóa chặt đường về!", tail_dir="left", bg=(255, 253, 231), font_size=23, scale=ease_out_back(dt / 0.25))
-        if dt > 22.0:
-            draw_stamp(img, 860, 420, "THUA GIA CÁT ĐÚNG CÁI QUẠT!", color=(192, 57, 43), angle=-6, scale=ease_out_back((dt - 22.0) / 0.25), font_size=38)
+        # NEW: Dai Viet Military Command Tent — Generals Council around the war table!
+        img = get_bg("bg_leu_chi_huy_hq.png", crop_margin=0.0)
+        is_central_turn = (cut_tent + 13.0 <= t < cut_ngo)
+        is_ngo_turn = (cut_ngo <= t < cut_ngo + 28.0)
+        # 4 Generals standing around the central wooden war table
+        paste_hq_character(img, 230, 430, scale=0.98, role="duong", mood="chill", talk=0.0, facing=1, t=t, show_prop=False)
+        paste_hq_character(img, 465, 400, scale=1.14, role="ngoquyen", mood="pointing" if is_ngo_turn else "chill", talk=env if is_ngo_turn else 0.0, facing=1, t=t, show_prop=is_ngo_turn)
+        paste_hq_character(img, 815, 405, scale=1.02, role="tuong_viet", mood="panic" if is_central_turn else "chill", talk=env if is_central_turn else 0.0, facing=-1, t=t, show_prop=False)
+        paste_hq_character(img, 1050, 430, scale=0.98, role="linh_vn", mood="chill", talk=0.0, facing=-1, t=t, show_prop=False)
+        draw_label_pill(img, 640, 48, "LỀU TRẠI CHỈ HUY — NGÔ QUYỀN & CÁC TƯỚNG HỘI HỌP BÀN MƯU!", bg=(255, 243, 176), font_size=23)
+        if is_central_turn:
+            draw_speech_bubble(img, 895, 195, "Thưa chủ tướng, tàu Nam Hán to rứa,\nđông quân rứa, đánh trực diện\nrăng mà lại được tụi nó mô?!", tail_dir="bottom", bg=(255, 253, 231), font_size=20, scale=ease_out_back((t - (cut_tent + 13.0)) / 0.25))
+        elif t >= cut_ngo:
+            dt = t - cut_ngo
+            paste_sprite(img, "sticker_lightbulb.png", 465, 195, width=78)
+            draw_speech_bubble(img, 815, 185, "Đóng cọc gỗ lim bịt sắt dưới lòng sông!\nTriều lên dụ địch vào rọ,\nTriều rút khóa chặt đường về!", tail_dir="left", bg=(255, 253, 231), font_size=21, scale=ease_out_back(dt / 0.25))
+            if dt > 30.0:
+                draw_stamp(img, 850, 390, "THUA GIA CÁT ĐÚNG CÁI QUẠT!", color=(192, 57, 43), angle=-6, scale=ease_out_back((dt - 30.0) / 0.25), font_size=36)
         return img
 
-def render_s08(t, dur, env):
-    if t < 26.0:
+def render_s08(t, dur, env, beats):
+    if t < 29.0:
         img = get_bg("bg_stakes_construction.png")
         surf, ctx = new_cairo()
         draw_winter_rain(ctx, t, count=36)
         overlay_cairo_on_rgb(img, surf)
-        paste_hq_character(img, 260, 535, scale=1.08, role="danlang", mood="shout", facing=1, t=t)
-        paste_hq_character(img, 1020, 535, scale=1.08, role="linh_vn", mood="pointing", facing=-1, t=t, prop_override="prop_coc_bach_dang_hq.png")
+        paste_hq_character(img, 245, 540, scale=1.06, role="danlang", mood="shout", talk=env if 8.0 < t < 22.0 else 0.0, facing=1, t=t)
+        paste_hq_character(img, 1035, 540, scale=1.06, role="linh_vn", mood="pointing", facing=-1, t=t, prop_override="prop_coc_bach_dang_hq.png")
         draw_label_pill(img, 640, 52, "ĐÊM ĐÔNG GIÁ RÉT — TOÀN DÂN ĐÓNG NGHÌN CỌC LIM BỊT SẮT", bg=(255, 243, 176), font_size=24)
         return img
     else:
-        dt = t - 26.0
+        dt = t - 29.0
+        img = get_bg("bg_bo_song_bien.png", fallback_hex="#BDE0FE")
         surf, ctx = new_cairo()
-        ctx.set_source_rgb(*hex_rgb("#BDE0FE")); ctx.rectangle(0, 0, W, H); ctx.fill()
-        ctx.set_source_rgb(*hex_rgb("#7F5539")); ctx.rectangle(0, 540, W, 180); ctx.fill()
+        ctx.set_source_rgba(0.38, 0.25, 0.16, 0.88); ctx.rectangle(0, 540, W, 180); ctx.fill()
         for sx in [190, 320, 450, 580, 710, 840, 970, 1100]:
-            ctx.set_line_width(4.5); ctx.set_source_rgb(*hex_rgb("#9C6644")); ctx.rectangle(sx - 13, 380, 26, 175); ctx.fill_preserve()
+            ctx.set_line_width(4.5); ctx.set_source_rgb(*hex_rgb("#8D5524")); ctx.rectangle(sx - 13, 380, 26, 175); ctx.fill_preserve()
             ctx.set_source_rgb(0.1, 0.1, 0.12); ctx.stroke()
             ctx.set_source_rgb(*hex_rgb("#E5E8E8")); ctx.move_to(sx - 16, 380); ctx.line_to(sx, 334); ctx.line_to(sx + 16, 380); ctx.close_path(); ctx.fill_preserve(); ctx.stroke()
         wy = 505 - 215 * ease_out_cubic(min(1.0, dt / 6.0))
-        ctx.set_source_rgba(0.14, 0.54, 0.90, 0.68)
+        ctx.set_source_rgba(0.10, 0.48, 0.82, 0.72)
         ctx.move_to(0, wy)
         for x in range(0, W + 40, 40): ctx.line_to(x, wy + math.sin(x * 0.02 + t * 4.5) * 7)
         ctx.line_to(W, 545); ctx.line_to(0, 545); ctx.close_path(); ctx.fill()
-        img = cairo_to_rgb(surf)
+        overlay_cairo_on_rgb(img, surf)
         draw_label_pill(img, 640, 54, "TRIỀU CƯỜNG PHỦ PHẲNG LÌ — BẪY TỬ THẦN VÔ HÌNH!", bg=(202, 240, 248), font_size=25)
-        if dt > 20.0:
-            draw_speech_bubble(img, 640, 200, "Mưa dầm gió bấc tràn về\nThuyền to cậy sức mải mê tiến vào\nNào ngờ nước rút ào ào\nCọc lim bịt sắt đón chào quân xâm!", bg=(255, 253, 231), font_size=23, scale=ease_out_back((dt - 20.0) / 0.25))
+        if dt > 17.5:
+            draw_speech_bubble(img, 640, 200, "Mưa dầm gió bấc tràn về\nThuyền to cậy sức mải mê tiến vào\nNào ngờ nước rút ào ào\nCọc lim bịt sắt đón chào quân xâm!", bg=(255, 253, 231), font_size=23, scale=ease_out_back((dt - 17.5) / 0.25))
         return img
 
-def render_s09(t, dur, env):
+def render_s09(t, dur, env, beats):
     img = render_bach_dang_museum_map(t, phase="layout", progress=min(1.0, t / 14.0))
     if t > 52.0:
         draw_stamp(img, 640, 340, "TUYỆT ĐỐI ĐIỆN ẢNH!", color=(215, 32, 39), angle=-6, scale=ease_out_back((t - 52.0) / 0.25), font_size=56)
     return img
 
-def render_s10(t, dur, env):
+def render_s10(t, dur, env, beats):
     if t < 32.0:
         surf, ctx = new_cairo()
         ctx.set_source_rgb(*hex_rgb("#BDE0FE")); ctx.rectangle(0, 0, W, H); ctx.fill()
@@ -1018,71 +1042,74 @@ def render_s10(t, dur, env):
         draw_speech_bubble(img, 340, 225, "BỎ ĐỘI HÌNH DÒ ĐƯỜNG!\nĐUỔI THEO BĂM VẰM\nBỌN CHÚNG CHO TA!", tail_dir="right", bg=(255, 224, 224), font_size=24, scale=ease_out_back(dt / 0.25))
         return img
 
-def render_s11(t, dur, env):
-    if t < 18.0:
-        img = render_bach_dang_museum_map(t, phase="pincer", progress=min(1.0, t / 12.0))
-        draw_label_pill(img, 640, 670, "QUA GIỜ NGỌ: THỦY TRIỀU RÚT CỰC NHANH RA CỬA NAM TRIỆU!", bg=(255, 243, 176), font_size=22)
+def render_s11(t, dur, env, beats):
+    cut1 = beats[1] if len(beats) > 1 else 22.78
+    if t < cut1:
+        img = render_bach_dang_museum_map(t, phase="pincer", progress=min(1.0, t / 14.0))
+        draw_label_pill(img, 640, 675, "QUA GIỜ NGỌ: THỦY TRIỀU RÚT CỰC NHANH RA CỬA NAM TRIỆU!", bg=(255, 243, 176), font_size=21)
         return img
     else:
-        dt = t - 18.0
+        dt = t - cut1
         img = get_bg("bg_comic_radial_yellow.png", fallback_hex="#FFB703")
-        paste_hq_character(img, 410, 485, scale=1.60, role="ngoquyen", mood="shout", talk=env, facing=1, t=t)
-        paste_sprite(img, "sticker_exclamation.png", 260, 240, width=90)
-        draw_speech_bubble(img, 895, 265, "THỜI CƠ ĐÃ ĐIỂM!\nNỔI TRỐNG TỔNG PHẢN CÔNG!\nKHÔNG CHO MỘT THUYỀN NÀO VỀ!", tail_dir="left", text_col=(180, 20, 20), bg=(255, 253, 231), font_size=26, scale=ease_out_back(dt / 0.25))
-        if dt > 17.5:
-            draw_stamp(img, 885, 485, "XÔNG LÊN!", color=(215, 32, 39), angle=-8, scale=ease_out_back((dt - 17.5) / 0.22), font_size=60)
+        # Ngo Quyen (Northern voice!) raising rotated sword outward/upward to rally!
+        paste_hq_character(img, 395, 485, scale=1.58, role="ngoquyen", mood="shout", talk=env, facing=1, t=t)
+        paste_sprite(img, "sticker_exclamation.png", 250, 240, width=90)
+        draw_speech_bubble(img, 895, 255, "GIỜ LÀNH ĐÃ ĐIỂM!\nNỔI TRỐNG TỔNG PHẢN CÔNG!\nKHÔNG CHO MỘT THUYỀN NÀO THOÁT!", tail_dir="left", text_col=(180, 20, 20), bg=(255, 253, 231), font_size=24, scale=ease_out_back(dt / 0.25))
+        if dt > 12.5:
+            draw_stamp(img, 885, 485, "XÔNG LÊN!", color=(215, 32, 39), angle=-8, scale=ease_out_back((dt - 12.5) / 0.22), font_size=60)
         return img
 
-def render_s12(t, dur, env):
+def render_s12(t, dur, env, beats):
     if t < 18.0:
         return render_bach_dang_museum_map(t, phase="pincer", progress=1.0)
     else:
         dt = t - 18.0
+        # Clean stakes ambush background — NO extra scenery_coc_bach_dang_cum covering the art!
         img = get_bg("bg_stakes_ambush.png")
-        paste_sprite(img, "scenery_coc_bach_dang_cum.png", 340, 580, width=290)
-        paste_sprite(img, "scenery_coc_bach_dang_cum.png", 940, 580, width=290)
         surf, ctx = new_cairo()
-        draw_raging_fire_and_arrows(ctx, t, intensity=1.15)
-        draw_cartoon_melee_dust(ctx, 310, 415, t, scale=1.15)
-        draw_cartoon_melee_dust(ctx, 970, 425, t + 0.5, scale=1.15)
+        draw_raging_fire_and_arrows(ctx, t, intensity=1.12)
+        draw_cartoon_melee_dust(ctx, 310, 415, t, scale=1.10)
+        draw_cartoon_melee_dust(ctx, 970, 425, t + 0.5, scale=1.10)
         overlay_cairo_on_rgb(img, surf)
-        draw_stamp(img, 640, 155, "XIÊN NHƯ BÚN CHẢ!", color=(215, 32, 39), angle=-7, scale=ease_out_back(dt / 0.25), font_size=60)
+        draw_stamp(img, 640, 155, "XIÊN NHƯ BÚN CHẢ!", color=(215, 32, 39), angle=-7, scale=ease_out_back(dt / 0.25), font_size=58)
+        if 3.2 < dt < 7.5:
+            draw_label_pill(img, 640, 625, "TRỜI ƠI, RĂNG MÀ RA NÔNG NỖI RỨA?!", bg=(255, 249, 196), text_col=(165, 25, 25), font_size=24)
         if dt > 17.5:
             draw_stamp(img, 640, 565, "KIẾP NẠN THỨ 82!", color=(20, 20, 25), angle=5, scale=ease_out_back((dt - 17.5) / 0.25), font_size=50)
         return img
 
-def render_s13(t, dur, env):
+def render_s13(t, dur, env, beats):
     if t < 24.0:
         return render_bach_dang_museum_map(t, phase="infantry", progress=1.0)
     else:
         dt = t - 24.0
-        img = get_bg("Tran-bach-Dang-01.jpg", fallback_hex="#264653")
-        paste_sprite(img, "scenery_bui_tre.png", 120, 480, width=220)
-        paste_sprite(img, "scenery_khoi_bui.png", 640, 560, width=420)
+        # Clean painted battle background — NO scenery_bui_tre or scenery_khoi_bui covering the art!
+        img = get_bg("Tran-bach-Dang-01.jpg", crop_margin=0.0, fallback_hex="#264653")
         paste_hq_character(img, 310, 515, scale=1.18, role="linh_vn", mood="shout", facing=1, t=t, prop_override="prop_cung_ten.png")
         paste_hq_character(img, 915, 535, scale=1.28, role="hoangthao", mood="panic", dead=dt > 12.0, facing=-1, t=t)
         surf, ctx = new_cairo()
-        draw_raging_fire_and_arrows(ctx, t, intensity=0.85)
+        draw_raging_fire_and_arrows(ctx, t, intensity=0.82)
         overlay_cairo_on_rgb(img, surf)
         draw_label_pill(img, 640, 52, "BỘ BINH ĐỖ CẢNH THẠC PHỤC KÍCH — LƯU HOẰNG THÁO TỬ TRẬN!", bg=(255, 205, 210), text_col=(150, 20, 20), font_size=23)
         if dt > 20.0:
             draw_stamp(img, 640, 260, "CÒN CÁI NỊT!", color=(215, 32, 39), angle=-9, scale=ease_out_back((dt - 20.0) / 0.25), font_size=62)
         return img
 
-def render_s14(t, dur, env):
+def render_s14(t, dur, env, beats):
     if t < 25.0:
         img = get_bg("bg_cung_dien_trieu_dinh.png")
-        paste_hq_character(img, 640, 505, scale=1.42, role="luucung", mood="sad", facing=-1, t=t)
-        paste_sprite(img, "sticker_sweat_drop.png", 735, 345, width=75)
-        paste_sprite(img, "sticker_dizzy_stars.png", 640, 265, width=155)
+        paste_hq_character(img, 640, 415, scale=1.22, role="luucung", mood="sad", facing=-1, t=t, seated=True)
+        paste_hq_character(img, 290, 520, scale=1.15, role="tieuich", mood="sad", facing=1, t=t)
+        paste_sprite(img, "sticker_sweat_drop.png", 725, 295, width=70)
+        paste_sprite(img, "sticker_dizzy_stars.png", 640, 225, width=145)
         draw_label_pill(img, 640, 52, "HẢI MÔN: VUA NAM HÁN LƯU CUNG ÔM MẶT KHÓC RỐNG!", bg=(220, 235, 248), font_size=24)
         if t > 14.5:
-            draw_stamp(img, 640, 215, "HƠN 70 TUỔI CHƯA THẤY CẢNH NÀY!", color=(180, 20, 20), angle=-5, scale=ease_out_back((t - 14.5) / 0.25), font_size=38)
+            draw_stamp(img, 640, 195, "HƠN 70 TUỔI CHƯA THẤY CẢNH NÀY!", color=(180, 20, 20), angle=-5, scale=ease_out_back((t - 14.5) / 0.25), font_size=36)
         return img
     else:
         dt = t - 25.0
         img = get_bg("bg_coronation_939.png")
-        paste_hq_character(img, 640, 505, scale=1.45, role="ngoquyen_king", mood="thumbsup", facing=1, t=t)
+        paste_hq_character(img, 640, 505, scale=1.42, role="ngoquyen_king", mood="thumbsup", facing=1, t=t)
         draw_label_pill(img, 640, 52, "MÙA XUÂN 939 — NGÔ QUYỀN XƯNG VƯƠNG TẠI CỔ LOA", bg=(255, 243, 176), font_size=25)
         if dt > 3.0:
             draw_stamp(img, 640, 210, "CHẤM DỨT 1.000 NĂM BẮC THUỘC!", color=(192, 57, 43), angle=-4, scale=ease_out_back((dt - 3.0) / 0.25), font_size=44)
@@ -1090,27 +1117,31 @@ def render_s14(t, dur, env):
             draw_stamp(img, 970, 520, "10 ĐIỂM!", color=(30, 130, 76), angle=8, scale=ease_out_back((dt - 17.0) / 0.25), font_size=52)
         return img
 
-def render_s15(t, dur, env):
+def render_s15(t, dur, env, beats):
+    # Exact 3-card sync with s15a, s15b, s15c — ZERO "chuẩn sách giáo khoa" wording!
+    b2 = beats[1] if len(beats) > 1 else 19.94
+    b3 = beats[2] if len(beats) > 2 else 33.76
+    img = get_bg("bg_phong_thi_nghiem.png", fallback_hex="#264653")
     surf, ctx = new_cairo()
-    ctx.set_source_rgb(*hex_rgb("#264653")); ctx.rectangle(0, 0, W, H); ctx.fill()
-    draw_rounded_rect(ctx, 56, 46, 1168, 628, 24); ctx.set_source_rgb(*hex_rgb("#2A9D8F")); ctx.fill_preserve()
-    ctx.set_line_width(8); ctx.set_source_rgb(*hex_rgb("#E9C46A")); ctx.stroke()
-    img = cairo_to_rgb(surf)
-    paste_hq_character(img, 185, 535, scale=1.08, role="host", mood="pointing", talk=env, facing=1, t=t)
-    draw_label_pill(img, 640, 108, "3 BÀI HỌC KINH ĐIỂN CHUẨN SÁCH GIÁO KHOA", bg=(255, 243, 176), font_size=28)
+    draw_rounded_rect(ctx, 320, 62, 910, 588, 24)
+    ctx.set_source_rgba(0.11, 0.31, 0.34, 0.88); ctx.fill_preserve()
+    ctx.set_line_width(7); ctx.set_source_rgb(*hex_rgb("#E9C46A")); ctx.stroke()
+    overlay_cairo_on_rgb(img, surf)
+    paste_hq_character(img, 185, 520, scale=1.18, role="host", mood="pointing", talk=env, facing=1, t=t)
+    draw_label_pill(img, 775, 118, "3 BÀI HỌC LỊCH SỬ ĐẮT GIÁ — TRẬN BẠCH ĐẰNG 938", bg=(255, 243, 176), font_size=24)
     for at, cy, txt, col in [
-        (7.5,  245, "1. BIẾN THIÊN THỜI (GIÓ BẤC, NHẬT TRIỀU) THÀNH VŨ KHÍ", (255, 255, 255)),
-        (22.0, 385, "2. ĐÁNH PHỦ ĐẦU — DỌN SẠCH NỘI GIÁN KIỀU CÔNG TIỄN", (255, 249, 196)),
-        (36.0, 525, "3. SỨC MẠNH ĐẠI ĐOÀN KẾT QUÂN VÀ DÂN ĐẠI VIỆT", (202, 240, 248)),
+        (5.5,  248, "1. DỌN SẠCH NỘI PHẢN TRƯỚC KHI ĐÁNH NGOẠI XÂM", (255, 255, 255)),
+        (b2,   388, "2. BIẾN THIÊN THỜI (GIÓ BẤC, NHẬT TRIỀU) THÀNH VŨ KHÍ", (255, 249, 196)),
+        (b3,   528, "3. ĐẠI ĐOÀN KẾT QUÂN DÂN — NỀN MÓNG ĐỘC LẬP NGHÌN NĂM", (202, 240, 248)),
     ]:
         if t >= at:
-            draw_label_pill(img, 710, cy, txt, bg=col, font_size=24)
+            draw_label_pill(img, 775, cy, txt, bg=col, font_size=21)
     return img
 
-def render_s16(t, dur, env):
+def render_s16(t, dur, env, beats):
+    # Clean street tea stall outro background — NO extra scenery_ban_tra_da covering the painted table!
     img = get_bg("bg_tra_da_outro.png")
-    paste_sprite(img, "scenery_ban_tra_da.png", 260, 585, width=320)
-    paste_hq_character(img, 180, 510, scale=1.18, role="host", mood="thumbsup", talk=env, facing=1, t=t)
+    paste_hq_character(img, 175, 520, scale=1.15, role="host", mood="thumbsup", talk=env, facing=1, t=t, seated=True)
     draw_label_pill(img, 640, 52, "GÓC TRÀ ĐÁ VỈA HÈ — 3 BÀI HỌC ĐỜI THƯỜNG", bg=(255, 243, 176), font_size=25)
     if t >= 5.0:  draw_label_pill(img, 725, 160, "1. XEM DỰ BÁO THỜI TIẾT & NGHE LỜI CỐ VẤN — ĐỪNG GÁY SỚM!", bg=(255, 205, 210), font_size=21)
     if t >= 15.5: draw_label_pill(img, 725, 245, "2. TUYỆT ĐỐI KHÔNG PHẢN THẦY BÁN ĐỨNG ĐỒNG ĐỘI!", bg=(245, 238, 255), font_size=21)
@@ -1128,22 +1159,11 @@ RENDERERS = {
     "SCENE_13": render_s13, "SCENE_14": render_s14, "SCENE_15": render_s15, "SCENE_16": render_s16,
 }
 
-def render_scene_frame(sid, t, dur, env):
-    spec = _SCENE_SPECS.get(sid)
-    if spec and spec.get("shots"):
-        roles = cartoon_declarative.merge_roles(ROLE_SPEC, _CUSTOM_ROLES)
-        return cartoon_declarative.render_declarative_scene(
-            spec, t, dur, env, sys.modules[__name__], role_map=roles
-        )
-    if sid in RENDERERS:
-        return RENDERERS[sid](t, dur, env)
-    raise KeyError(f"Unknown scene renderer id: {sid}")
-
-
 def render_scene_worker(args):
-    sid, sdur, env_list, clip_path = args
+    sid, sdur, env_list, beat_starts, clip_path = args
     t0 = time.time()
     nf = int(round(sdur * FPS))
+    fn = RENDERERS[sid]
     cmd = [
         "ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
         "-s", f"{W}x{H}", "-pix_fmt", "rgb24", "-r", str(FPS), "-i", "-",
@@ -1153,156 +1173,66 @@ def render_scene_worker(args):
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     for f in range(nf):
-        rgb = render_scene_frame(sid, f / FPS, sdur, float(env_list[min(f, len(env_list) - 1)]))
+        rgb = fn(f / FPS, sdur, float(env_list[min(f, len(env_list) - 1)]), beat_starts)
         proc.stdin.write(rgb.tobytes())
     proc.stdin.close()
     err = proc.stderr.read()
     proc.wait()
     if proc.returncode != 0:
-        raise RuntimeError(f"FFmpeg {sid} failed: {err.decode('utf-8', errors='replace')}")
+        raise RuntimeError(f"FFmpeg {sid} failed: {err.decode('utf-8', errors='ignore')}")
     return sid, nf, time.time() - t0
 
-
-def run_synthetic_benchmark(workers=0):
-    """Run an in-memory 120-frame CPU benchmark on the procedural museum map scene."""
-    t0 = time.time()
-    fn = RENDERERS["SCENE_09"]
-    for f in range(120):
-        fn(f / FPS, 25.0, 0.5)
-    dt = time.time() - t0
-    fps_speed = 120.0 / max(dt, 1e-6)
-    n_workers = workers if workers > 0 else max(1, min(4, os.cpu_count() or 2))
-    est_total = (455.0 * FPS) / (fps_speed * n_workers)
-    print(
-        f"BENCHMARK SCENE_09 (Procedural): 120 frames in {dt:.2f}s ({fps_speed:.1f} fps/core) "
-        f"-> Est full render ({n_workers} workers): ~{est_total / 60:.1f} min!"
-    )
-
-
-def validate_episode_inputs(sb, audio_dir, sfx_root, assets_dir=""):
-    """Fail fast if any storyboard scene renderer, audio, foley, or SFX file is missing."""
-    locale = sb.get("locale", "vi")
-    missing_errors = []
-    for sc in sb.get("scenes", []):
-        sid = sc.get("id", "<missing>")
-        has_shots = isinstance(sc.get("shots"), list) and len(sc.get("shots")) > 0
-        if not has_shots and sid not in RENDERERS:
-            missing_errors.append(f"Unknown scene renderer id (and no declarative shots): {sid}")
-        for af in sc.get("audio", []):
-            ap = resolve_audio_path(audio_dir, af)
-            if not os.path.isfile(ap):
-                missing_errors.append(f"Missing scene audio ({sid}): {ap}")
-        for fo in sc.get("foley", []):
-            fp = resolve_foley_path(sfx_root, assets_dir, fo["file"], locale=locale)
-            if not os.path.isfile(fp):
-                missing_errors.append(f"Missing foley audio ({sid}): {fp}")
-        for sx in sc.get("sfx", []):
-            sp = resolve_sfx_path(sfx_root, audio_dir, sx["file"])
-            if not os.path.isfile(sp):
-                missing_errors.append(f"Missing sfx audio ({sid}): {sp}")
-    if missing_errors:
-        raise FileNotFoundError(
-            "Pre-render validation failed:\n  - " + "\n  - ".join(missing_errors)
-        )
-
-
-def _save_qc_sheets(sb, seg_durs, assets_dir, ep_dir, out_dir):
-    custom_roles = sb.get("roles") or {}
-    scene_specs = {sc["id"]: sc for sc in sb.get("scenes", []) if "id" in sc}
-    init_worker(assets_dir, ep_dir, custom_roles=custom_roles, scene_specs=scene_specs)
-    scenes = sb.get("scenes", [])
-    n_sc = len(scenes)
-    rows = max(3, int(math.ceil(max(1, n_sc) / 4.0)))
-    sheet = Image.new("RGB", (426 * 4, 240 * rows), (20, 20, 20))
-    for idx, sc in enumerate(scenes):
-        dur_sc = seg_durs[idx] if idx < len(seg_durs) else 30.0
-        t_sample = float(sc.get("qc_at", min(15.0, dur_sc * 0.5)))
-        im = render_scene_frame(sc["id"], t_sample, dur_sc, 0.6).resize((426, 240), Image.LANCZOS)
-        sheet.paste(im, ((idx % 4) * 426, (idx // 4) * 240))
-    qc_generic = os.path.join(out_dir, "qc_scenes.png")
-    qc_numbered = os.path.join(out_dir, f"qc_{n_sc}scenes.png")
-    sheet.save(qc_generic)
-    if qc_numbered != qc_generic:
-        shutil.copyfile(qc_generic, qc_numbered)
-    if n_sc == 16:
-        shutil.copyfile(qc_generic, os.path.join(out_dir, "qc_12scenes.png"))
-    print(f"[QC] Saved {qc_generic} and {qc_numbered}")
-    return qc_generic
-
-
-def main(argv=None):
-    args = parse_args(argv)
-    if args.test_bench:
-        run_synthetic_benchmark(workers=args.workers)
-        return
-
-    qc_only = args.qc_only or os.environ.get("QC_ONLY") == "1"
+def main():
     t_start = time.time()
-    dirs = resolve_dirs(carton_dir=args.carton_dir, ep_name=args.ep_name)
+    dirs = resolve_dirs()
     ep_dir, audio_dir, sfx_root, assets_dir, out_dir = (
         dirs["EP_DIR"], dirs["AUDIO_DIR"], dirs["SFX_ROOT"], dirs["ASSETS_DIR"], dirs["OUT_DIR"]
     )
-    with open(os.path.join(ep_dir, "storyboard.json"), "r", encoding="utf-8") as f:
+    with open(os.path.join(ep_dir, "storyboard.json"), encoding="utf-8") as f:
         sb = json.load(f)
 
-    validate_episode_inputs(sb, audio_dir, sfx_root, assets_dir=assets_dir)
-
-    locale = sb.get("locale", "vi")
-    custom_roles = sb.get("roles") or {}
-    scene_specs = {sc["id"]: sc for sc in sb.get("scenes", []) if "id" in sc}
-
-    if qc_only:
-        seg_durs_qc = []
-        for sc in sb["scenes"]:
-            if sc.get("audio"):
-                parts = [load_audio_any(resolve_audio_path(audio_dir, af), norm_peak=0.88) for af in sc["audio"]]
-                joined = np.concatenate(parts) if len(parts) > 1 else parts[0]
-                seg_durs_qc.append(max(1.0, len(joined) / SR))
-            else:
-                seg_durs_qc.append(float(sc.get("dur", 30.0)))
-        _save_qc_sheets(sb, seg_durs_qc, assets_dir, ep_dir, out_dir)
-        print(f"[QC-ONLY] Done in {time.time() - t_start:.1f}s")
-        return
-
-    # 1. Build master audio track (100% original TTS + original Share_SFX_Cartoon foley/SFX!)
-    seg_audios, seg_envs, seg_durs, offsets = [], [], [], []
+    # 1. Build master audio track + exact beat_starts per scene!
+    seg_audios, seg_envs, seg_durs, seg_beats, offsets = [], [], [], [], []
     cur_t, gap = 0.0, 0.18
     mute_ranges = []
     for sc in sb["scenes"]:
-        parts = [load_audio_any(resolve_audio_path(audio_dir, af), norm_peak=0.88) for af in sc["audio"]]
+        parts = [load_audio_any(os.path.join(audio_dir, af), norm_peak=0.88) for af in sc["audio"]]
+        b_starts = []
+        acc = 0.0
+        for pt in parts:
+            b_starts.append(acc)
+            acc += len(pt) / SR
         joined = np.concatenate(parts) if len(parts) > 1 else parts[0]
         seg_audios.append(joined)
+        seg_beats.append(b_starts)
         d = len(joined) / SR
         seg_durs.append(d)
         seg_envs.append(compute_envelope(joined, FPS).tolist())
         offsets.append(cur_t)
-        if isinstance(sc.get("mute_bgm"), list) and len(sc["mute_bgm"]) >= 2:
-            mute_ranges.append((cur_t + float(sc["mute_bgm"][0]), cur_t + float(sc["mute_bgm"][1])))
-        elif sc.get("mute_bgm_tail") is not None:
-            mute_ranges.append((cur_t + max(0.0, d - float(sc["mute_bgm_tail"])), cur_t + d))
-        elif not sc.get("shots") and sc["id"] in ("SCENE_05", "SCENE_11"):
+        if sc["id"] in ("SCENE_05", "SCENE_11"):
             mute_ranges.append((cur_t + max(0.0, d - 16.0), cur_t + d))
         cur_t += d + gap
 
     total_dur = cur_t + 0.5
-    n_master = int(math.ceil(total_dur * SR))
-    master = np.zeros(n_master, dtype=np.float32)
-    master += make_subtle_bgm(total_dur, mute_ranges, n_samples=n_master)
+    master = np.zeros(int(math.ceil(total_dur * SR)), dtype=np.float32)
+    master += make_subtle_bgm(total_dur, mute_ranges)
 
     for idx, sc in enumerate(sb["scenes"]):
         off = offsets[idx]
         mix_sfx(master, seg_audios[idx], off)
         for fo in sc.get("foley", []):
-            p = resolve_foley_path(sfx_root, assets_dir, fo["file"], locale=locale)
+            p = os.path.join(sfx_root, fo["file"])
+            if not os.path.exists(p):
+                p = os.path.join(sfx_root, "vocal_foley", os.path.basename(fo["file"]))
             mix_sfx(master, load_audio_any(p, norm_peak=fo.get("vol", 0.58)), off + fo["at"])
         for sx in sc.get("sfx", []):
-            p = resolve_sfx_path(sfx_root, ep_dir, sx["file"])
+            p = os.path.join(sfx_root, sx["file"])
             mix_sfx(master, load_audio_any(p, norm_peak=sx.get("vol", 0.42)), off + sx["at"])
         for bt in sc.get("bleep_at", []):
             mix_sfx(master, sfx_bleep(), off + bt)
 
     master = np.tanh(master * 0.95) * 0.95
-    tmp_dir = os.path.join(tempfile.gettempdir(), f"cartoon_tmp_{sb['episode_id']}")
+    tmp_dir = "/tmp/cartoon_tmp_clips"
     os.makedirs(tmp_dir, exist_ok=True)
     master_wav = os.path.join(tmp_dir, "master.wav")
     with wave.open(master_wav, "wb") as wf:
@@ -1310,79 +1240,73 @@ def main(argv=None):
         wf.writeframes((master * 32767).astype(np.int16).tobytes())
 
     # 2. Parallel render all scenes across CPU cores!
-    workers = args.workers if args.workers > 0 else max(1, min(4, os.cpu_count() or 2))
+    workers = max(1, min(4, os.cpu_count() or 2))
     n_sc = len(sb["scenes"])
-    print(f"[TURBO v5] Render song song {n_sc} cảnh ({total_dur/60:.1f} phút) với {workers} luồng CPU @ {FPS}fps -> upscale 1080p...")
+    print(f"[TURBO v5 PRO SYNC HQ] Render song song {n_sc} cảnh ({total_dur/60:.1f} phút) với {workers} luồng CPU @ {FPS}fps -> upscale 1080p...")
     jobs, clip_paths = [], []
     for idx, sc in enumerate(sb["scenes"]):
         cp = os.path.join(tmp_dir, f"{sc['id']}.mp4")
         clip_paths.append(cp)
-        jobs.append((sc["id"], seg_durs[idx] + gap, seg_envs[idx], cp))
+        jobs.append((sc["id"], seg_durs[idx] + gap, seg_envs[idx], seg_beats[idx], cp))
 
-    with ProcessPoolExecutor(
-        max_workers=workers,
-        initializer=init_worker,
-        initargs=(assets_dir, ep_dir, custom_roles, scene_specs),
-    ) as ex:
+    with ProcessPoolExecutor(max_workers=workers, initializer=init_worker, initargs=(assets_dir, ep_dir)) as ex:
         for sid, nf, dt in ex.map(render_scene_worker, jobs):
-            print(f"  [OK] {sid} ({nf} frames) in {dt:.1f}s")
+            print(f"  ✓ Xong {sid} ({nf} frames) trong {dt:.1f}s")
 
     # 3. Instant FFmpeg concat + audio mux!
     concat_txt = os.path.join(tmp_dir, "concat.txt")
-    with open(concat_txt, "w", encoding="utf-8") as f:
+    with open(concat_txt, "w") as f:
         for cp in clip_paths:
-            norm_cp = cp.replace("\\", "/")
-            f.write(f"file '{norm_cp}'\n")
+            f.write(f"file '{cp}'\n")
     out_mp4 = os.path.join(out_dir, f"{sb['episode_id']}_1080p_turbo.mp4")
     subprocess.run([
         "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt,
-        "-i", master_wav, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-        "-movflags", "+faststart", "-shortest", out_mp4
+        "-i", master_wav, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", out_mp4
     ], check=True)
-    print(f"\n[DONE] Rendered 1080p MP4 in {(time.time()-t_start)/60:.1f} min -> {out_mp4}")
+    print(f"\nHOÀN TẤT TOÀN BỘ VIDEO 1080p TRONG {(time.time()-t_start)/60:.1f} PHÚT -> {out_mp4}")
 
-    # 4. Generate QC contact sheets
+    # 4. Generate 16-scene (4x4) QC contact sheet (showing key new shots: China map, Throne, Tent Council, 2D Bach Dang Map!)
     try:
-        _save_qc_sheets(sb, seg_durs, assets_dir, ep_dir, out_dir)
+        init_worker(assets_dir, ep_dir)
+        rows = max(3, int(math.ceil(n_sc / 4.0)))
+        sheet = Image.new("RGB", (426 * 4, 240 * rows), (20, 20, 20))
+        qc_sample_t = {
+            "SCENE_01": 10.0, "SCENE_02": 20.0, "SCENE_03": 24.0, "SCENE_04": 16.0,
+            "SCENE_05": 24.0, "SCENE_06": 15.0, "SCENE_07": 66.0, "SCENE_08": 14.0,
+            "SCENE_09": 18.0, "SCENE_10": 15.0, "SCENE_11": 28.0, "SCENE_12": 23.0,
+            "SCENE_13": 14.0, "SCENE_14": 16.0, "SCENE_15": 38.0, "SCENE_16": 26.0,
+        }
+        for idx, sc in enumerate(sb["scenes"]):
+            sid = sc["id"]
+            st = min(qc_sample_t.get(sid, 15.0), seg_durs[idx] * 0.9)
+            im = RENDERERS[sid](st, seg_durs[idx], 0.72, seg_beats[idx]).resize((426, 240), Image.LANCZOS)
+            sheet.paste(im, ((idx % 4) * 426, (idx // 4) * 240))
+        qc16 = os.path.join(out_dir, "qc_16scenes.png")
+        sheet.save(qc16)
+        shutil.copyfile(qc16, os.path.join(out_dir, "qc_12scenes.png"))
+        print(f"[QC] Đã xuất {qc16}")
     except Exception as e:
         print("[QC NOTE]", e)
-
-    # 5. Auto-cut 3-5 viral 9:16 Shorts directly to out_dir/Shorts/
-    shorts_count = args.shorts_count if args.shorts_count >= 0 else int(os.environ.get("SHORTS_COUNT", "5"))
-    if shorts_count > 0:
-        scene_timings = [
-            {
-                "idx": idx,
-                "scene": sc,
-                "start": max(0.0, offsets[idx] - 0.04),
-                "dur": seg_durs[idx] + 0.12,
-            }
-            for idx, sc in enumerate(sb["scenes"])
-        ]
-        shorts_dir = os.path.join(out_dir, "Shorts")
-        shorts_tmp = os.path.join(tmp_dir, "shorts_tmp")
-        generated_shorts = cartoon_shorts.generate_shorts(
-            full_mp4=out_mp4,
-            sb=sb,
-            scene_timings=scene_timings,
-            out_shorts_dir=shorts_dir,
-            count=shorts_count,
-            font_path=FONT_BOLD,
-            tmp_dir=shorts_tmp,
-        )
-        print(f"[SHORTS] Generated {len(generated_shorts)} vertical Shorts -> {shorts_dir}")
 
     if os.environ.get("CI_HEADLESS") == "1":
         return
 
-    if os.path.exists("/content/drive/MyDrive"):
-        try:
+    try:
+        if os.path.exists("/content/drive/MyDrive"):
             md = os.path.join("/content/drive/MyDrive", os.path.basename(out_mp4))
             shutil.copyfile(out_mp4, md)
             print(f"[SAVED TO MYDRIVE] {md}")
-        except Exception as e:
-            print("[NOTE] Video saved at:", out_mp4, "|", e)
-
+        from googleapiclient.discovery import build
+        from googleapiclient.http import MediaFileUpload
+        srv = build("drive", "v3")
+        f_up = srv.files().create(
+            body={"name": os.path.basename(out_mp4), "parents": ["15LugDMDIsfusE0P11JcWM5_qhTW06XC-"]},
+            media_body=MediaFileUpload(out_mp4, mimetype="video/mp4", resumable=True),
+            fields="id, webViewLink", supportsAllDrives=True
+        ).execute()
+        print(f"[UPLOADED TO EP01 DRIVE] {f_up.get('webViewLink')}")
+    except Exception as e:
+        print("[NOTE] Video đã lưu ở:", out_mp4, "|", e)
 
 if __name__ == "__main__":
     main()
