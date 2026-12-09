@@ -54,7 +54,7 @@ def _wrap_text(draw, text, font, max_w):
 
 
 def _build_hook_title(scene):
-    label = str(scene.get("label_vi") or scene.get("label_en") or scene.get("id") or "").strip()
+    label = str(scene.get("label_vi") or scene.get("label_en") or scene.get("title") or scene.get("id") or "").strip()
     stamps = scene.get("stamps") or []
     stamp_text = ""
     if stamps and isinstance(stamps[0], dict):
@@ -139,13 +139,19 @@ def select_viral_scenes(sb, scene_timings, count=5):
             score += 20
         if sc.get("foley"):
             score += 12
+        if sc.get("sfx"):
+            score += 8
         if sec == "dien_bien":
             score += 10
         elif sec == "boi_canh":
             score += 5
         if idx == 0 or sid == "SCENE_01":
             score += 18
-        if sec in ("bai_hoc_tra_da", "bai_hoc_sach") or sid == "SCENE_12":
+        if (
+            sec in ("bai_hoc_tra_da", "bai_hoc_sach")
+            or (sid == "SCENE_12" and len(scene_timings) <= 12)
+            or (len(scene_timings) >= 14 and idx >= len(scene_timings) - 2)
+        ):
             score -= 25
 
         clamped_dur = min(57.5, MAX_SHORT_DUR) if dur > MAX_SHORT_DUR else max(1.0, dur)

@@ -23,6 +23,17 @@ FORBIDDEN_TOKENS = [
     "1VFtvIRmde" + "IHqBnPZ4FVqR3E2y7-B7lAW",
     "12yora2Wyn" + "X3zah0_gYG7uh31J0zwhTIf",
     "1XZKyjfDWS" + "LBldS5KgZotlDA_xaqXGf7w",
+    "1JywsNwBHm" + "GG_lnd9vhxee3nnKHjYqiXK",
+    "1-CLgSVXiA" + "BoMk1nUH4XBsUfbzuGCGgiv",
+    "1tYN1TZ9By" + "3aHuk_LxJJHgEoW0Fgrqu4G",
+    "1mAedNGKHH" + "83EnZzpP9Ajql41oI8JEx-0",
+    "1peCVMym0d" + "0XN3onpj4tGvSPrMYToZBCh",
+    "1DwBbwYEHC" + "az4aX-uk1F3RCzuPLwrxKd9",
+    "1Fi4pTj_dH" + "lC17hgy8dAbmp6yqlWFCRaF",
+    "129OPV7SiJ" + "to49455ZpSu6nzJyghrR_Pa",
+    "1WSGLTAaFL" + "NCG5tpU77Nxnp23oXTofJ64",
+    "1dvIHJ84Mk" + "taZ0bB9JBWaYMYPXqQLO9LR",
+    "1EOKloGMWI" + "CPckqwy0J75zVxbi8joAfhJ",
 ]
 
 
@@ -100,8 +111,17 @@ def test_cairo_audio_and_procedural_scenes(tmp_path):
     assert len(bgm_frac) == len(master)
     master += bgm_frac
     assert len(engine.make_quirky_bgm(dur_frac, [], n_samples=len(master))) == len(master)
+    assert len(engine.make_subtle_bgm(dur_frac, [(0.2, 0.5)], n_samples=len(master))) == len(master)
 
-    for sid, t_val in [("SCENE_02", 1.0), ("SCENE_09", 1.0), ("SCENE_11", 21.0)]:
+    for sid, t_val in [
+        ("SCENE_02", 1.0),
+        ("SCENE_09", 1.0),
+        ("SCENE_11", 21.0),
+        ("SCENE_13", 1.0),
+        ("SCENE_14", 1.0),
+        ("SCENE_15", 10.0),
+        ("SCENE_16", 10.0),
+    ]:
         im = engine.RENDERERS[sid](t_val, 25.0, 0.5)
         assert im.size == (engine.W, engine.H)
         assert im.mode == "RGB"
@@ -114,25 +134,48 @@ def test_cairo_audio_and_procedural_scenes(tmp_path):
         assert clip_path.is_file()
         assert clip_path.stat().st_size > 0
 
-    # Ensure validate_episode_inputs fails fast on missing files
+    # Ensure validate_episode_inputs fails fast on missing audio or sfx files
     bad_wav = tmp_path / "missing.wav"
     assert not bad_wav.exists()
     with pytest.raises(FileNotFoundError):
         engine.validate_episode_inputs(
-            {"scenes": [{"id": "SCENE_11", "audio": ["missing.wav"], "foley": []}]},
+            {"scenes": [{"id": "SCENE_11", "audio": ["missing.wav"], "foley": [], "sfx": []}]},
             str(tmp_path),
             str(tmp_path),
         )
 
-    # Ensure validate_episode_inputs passes when audio exists
     ok_wav = tmp_path / "ok.wav"
     with wave.open(str(ok_wav), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(engine.SR)
         wf.writeframes(b"\x00\x00" * (engine.SR // 10))
+
+    with pytest.raises(FileNotFoundError):
+        engine.validate_episode_inputs(
+            {"scenes": [{"id": "SCENE_11", "audio": ["ok.wav"], "foley": [], "sfx": [{"file": "missing_sfx.mp3", "at": 0.1}]}]},
+            str(tmp_path),
+            str(tmp_path),
+        )
+
+    # Ensure validate_episode_inputs passes when audio, vocal_foley/, and sfx exist
+    vocal_dir = tmp_path / "vocal_foley"
+    vocal_dir.mkdir(exist_ok=True)
+    ok_foley = vocal_dir / "ok_foley.wav"
+    ok_foley.write_bytes(ok_wav.read_bytes())
+    ok_sfx = tmp_path / "ok_sfx.mp3"
+    ok_sfx.write_bytes(b"ID3")
     engine.validate_episode_inputs(
-        {"scenes": [{"id": "SCENE_11", "audio": ["ok.wav"], "foley": []}]},
+        {
+            "scenes": [
+                {
+                    "id": "SCENE_11",
+                    "audio": ["ok.wav"],
+                    "foley": [{"file": "vocal_foley/ok_foley.wav", "at": 0.0}],
+                    "sfx": [{"file": "ok_sfx.mp3", "at": 0.0}],
+                }
+            ]
+        },
         str(tmp_path),
         str(tmp_path),
     )
@@ -176,6 +219,29 @@ def test_shorts_selection_and_render(tmp_path):
 
     picks3 = cartoon_shorts.select_viral_scenes(sb, timings, count=3)
     assert len(picks3) == 3
+
+    # Verify v2.1 16-scene storyboard uses `title` for hook_title and excludes SCENE_15/16
+    sb16 = {
+        "episode_id": "Ep01_Bach_Dang_938_v2",
+        "scenes": [
+            {
+                "id": f"SCENE_{i:02d}",
+                "title": f"Cảnh {i}",
+                "foley": [{"file": "a.wav", "at": 1.0}] if i in (1, 5, 9, 12, 13, 16) else [],
+                "sfx": [{"file": "b.mp3", "at": 1.0}] if i in (1, 8, 9, 11, 12) else [],
+            }
+            for i in range(1, 17)
+        ],
+    }
+    timings16 = [
+        {"idx": i, "scene": sc, "start": i * 35.0, "dur": 34.0}
+        for i, sc in enumerate(sb16["scenes"])
+    ]
+    picks16 = cartoon_shorts.select_viral_scenes(sb16, timings16, count=5)
+    assert len(picks16) == 5
+    assert picks16[0]["hook_title"] == "Cảnh 1"
+    picked16_ids = {p["scene"]["id"] for p in picks16}
+    assert "SCENE_15" not in picked16_ids and "SCENE_16" not in picked16_ids
 
     if shutil.which("ffmpeg") and shutil.which("ffprobe"):
         src_mp4 = tmp_path / "full_16x9.mp4"

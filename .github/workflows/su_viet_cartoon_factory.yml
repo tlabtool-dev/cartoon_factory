@@ -1,4 +1,4 @@
-name: Su Viet Cartoon Factory (1080p Turbo)
+name: Su Viet Cartoon Factory (1080p Turbo v4 HQ)
 
 permissions:
   contents: read
@@ -120,24 +120,30 @@ jobs:
           print("Resolved CARTON_FOLDER_ID safely.")
           EOF
 
-      - name: Sync Episode Assets & Shared Vocal Foley from Google Drive
+      - name: Sync Episode Assets, Share_Core HQ Pictures & Share_SFX_Cartoon from Google Drive
         env:
           EP: ${{ github.event.inputs.episode_name }}
         run: |
           mkdir -p "/tmp/carton_work/${EP}" \
-                   "/tmp/carton_work/Share_SFX_Cartoon/vocal_foley" \
+                   "/tmp/carton_work/Share_Core/pictures" \
+                   "/tmp/carton_work/Share_SFX_Cartoon" \
                    "/tmp/carton_work/demo_03_bach_dang_studio" \
                    "/tmp/carton_work/demo_02_bach_dang_bo_doi"
 
           rclone copy "gdrive:${EP}" "/tmp/carton_work/${EP}" \
             --drive-root-folder-id="${CARTON_FOLDER_ID}" \
-            --include "*.wav" --include "*.png" --include "*.json" \
+            --include "*.wav" --include "*.png" --include "*.jpg" --include "*.jpeg" --include "*.json" \
             --transfers=8 --retries=5 --low-level-retries=10 --retries-sleep=5s --stats=0
 
-          rclone copy "gdrive:Share_SFX_Cartoon/vocal_foley" "/tmp/carton_work/Share_SFX_Cartoon/vocal_foley" \
+          rclone copy "gdrive:Share_Core/pictures" "/tmp/carton_work/Share_Core/pictures" \
             --drive-root-folder-id="${CARTON_FOLDER_ID}" \
-            --include "*.wav" \
-            --transfers=8 --retries=5 --low-level-retries=10 --retries-sleep=5s --stats=0 || true
+            --include "*.png" --include "*.jpg" --include "*.jpeg" \
+            --transfers=12 --retries=5 --low-level-retries=10 --retries-sleep=5s --stats=0 || true
+
+          rclone copy "gdrive:Share_SFX_Cartoon" "/tmp/carton_work/Share_SFX_Cartoon" \
+            --drive-root-folder-id="${CARTON_FOLDER_ID}" \
+            --include "*.wav" --include "*.mp3" \
+            --transfers=12 --retries=5 --low-level-retries=10 --retries-sleep=5s --stats=0 || true
 
           rclone copy "gdrive:demo_03_bach_dang_studio" "/tmp/carton_work/demo_03_bach_dang_studio" \
             --drive-root-folder-id="${CARTON_FOLDER_ID}" \
@@ -152,8 +158,10 @@ jobs:
           EP_DIR="/tmp/carton_work/${EP}"
           WAV_COUNT=$(find "$EP_DIR" -maxdepth 1 -name "*.wav" | wc -l)
           PNG_COUNT=$(find "$EP_DIR" -maxdepth 1 -name "*.png" | wc -l)
+          PIC_COUNT=$(find "/tmp/carton_work/Share_Core/pictures" -type f | wc -l)
+          SFX_COUNT=$(find "/tmp/carton_work/Share_SFX_Cartoon" -type f | wc -l)
           SB_OK=$( [ -f "$EP_DIR/storyboard.json" ] && echo "yes" || echo "no" )
-          echo "Synced ${EP}: wav=${WAV_COUNT}, png=${PNG_COUNT}, storyboard=${SB_OK}"
+          echo "Synced ${EP}: wav=${WAV_COUNT}, png=${PNG_COUNT}, storyboard=${SB_OK}, Share_Core/pictures=${PIC_COUNT}, Share_SFX_Cartoon=${SFX_COUNT}"
 
       - name: Render 1080p Full MP4 + 9:16 Shorts
         env:
@@ -168,14 +176,10 @@ jobs:
         env:
           EP: ${{ github.event.inputs.episode_name }}
         run: |
-          rclone copy "/tmp/carton_work/${EP}/${EP}_1080p_turbo.mp4" "gdrive:${EP}" \
+          rclone copy "/tmp/carton_work/${EP}" "gdrive:${EP}" \
             --drive-root-folder-id="${CARTON_FOLDER_ID}" \
+            --include "*_1080p_turbo.mp4" --include "qc_*.png" \
             --retries=5 --retries-sleep=5s --stats=0
-          if [ -f "/tmp/carton_work/${EP}/qc_12scenes.png" ]; then
-            rclone copy "/tmp/carton_work/${EP}/qc_12scenes.png" "gdrive:${EP}" \
-              --drive-root-folder-id="${CARTON_FOLDER_ID}" \
-              --retries=5 --retries-sleep=5s --stats=0
-          fi
           if [ -d "/tmp/carton_work/${EP}/Shorts" ]; then
             rclone copy "/tmp/carton_work/${EP}/Shorts" "gdrive:${EP}/Shorts" \
               --drive-root-folder-id="${CARTON_FOLDER_ID}" \
