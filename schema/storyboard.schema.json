@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/trungyds16-coder/cartoon_factory/schema/storyboard.schema.json",
+  "title": "Su Viet Cartoon Factory Storyboard v3.0",
+  "type": "object",
+  "required": ["episode_id", "scenes"],
+  "properties": {
+    "episode_id": { "type": "string", "minLength": 1 },
+    "title": { "type": "string" },
+    "title_vi": { "type": "string" },
+    "channel": { "type": "string" },
+    "version": { "type": "string" },
+    "locale": { "type": "string", "enum": ["vi", "en"], "default": "vi" },
+    "fps": { "type": "integer", "minimum": 10, "maximum": 30 },
+    "resolution": {
+      "type": "array",
+      "items": { "type": "integer" },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "allow_duplicate_audio": { "type": "boolean", "default": false },
+    "roles": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "armor": { "type": ["string", "null"] },
+          "hat": { "type": ["string", "null"] },
+          "beard": { "type": ["string", "null"] },
+          "glasses": { "type": ["string", "null"] },
+          "prop": { "type": ["string", "null"] },
+          "skin": { "type": "string" },
+          "fallback": { "type": "string" }
+        }
+      }
+    },
+    "shorts": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "type": "string" },
+          {
+            "type": "object",
+            "required": ["scene_id"],
+            "properties": {
+              "scene_id": { "type": "string" },
+              "hook_vi": { "type": "string" },
+              "hook": { "type": "string" }
+            }
+          }
+        ]
+      }
+    },
+    "scenes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "audio"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "title": { "type": "string" },
+          "label_vi": { "type": "string" },
+          "section": {
+            "type": "string",
+            "enum": ["boi_canh", "dien_bien", "y_nghia", "bai_hoc_sach", "bai_hoc_tra_da"]
+          },
+          "audio": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" }
+          },
+          "qc_at": { "type": "number", "minimum": 0 },
+          "mute_bgm_tail": { "type": "number", "minimum": 0 },
+          "mute_bgm": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "bleep_at": {
+            "type": "array",
+            "items": { "type": "number", "minimum": 0 }
+          },
+          "screen_shake_at": {
+            "type": "array",
+            "items": { "type": "number", "minimum": 0 }
+          },
+          "foley": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["file", "at"],
+              "properties": {
+                "file": { "type": "string" },
+                "at": { "type": "number", "minimum": 0 },
+                "vol": { "type": "number", "minimum": 0, "maximum": 1.5 }
+              }
+            }
+          },
+          "sfx": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["file", "at"],
+              "properties": {
+                "file": { "type": "string" },
+                "at": { "type": "number", "minimum": 0 },
+                "vol": { "type": "number", "minimum": 0, "maximum": 1.5 }
+              }
+            }
+          },
+          "shots": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["from"],
+              "properties": {
+                "from": { "type": "number", "minimum": 0 },
+                "to": { "type": ["number", "null"] },
+                "bg": { "type": "string" },
+                "fallback_hex": { "type": "string" },
+                "crop_margin": { "type": "number", "minimum": 0, "maximum": 0.2 },
+                "map": { "type": "object" },
+                "sprites": { "type": "array" },
+                "characters": { "type": "array" },
+                "effects": { "type": "array" },
+                "bubbles": { "type": "array" },
+                "pills": { "type": "array" },
+                "stamps": { "type": "array" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

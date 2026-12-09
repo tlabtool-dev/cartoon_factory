@@ -10,10 +10,14 @@ import time
 import wave
 from concurrent.futures import ProcessPoolExecutor
 
-import cairo
+try:
+    import cairo
+except ImportError:  # Allow validation/metadata tools to import without pycairo
+    cairo = None
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+import cartoon_declarative
 import cartoon_shorts
 
 # ==============================================================================
@@ -75,6 +79,11 @@ def parse_args(argv=None):
         help="Number of 9:16 Shorts to auto-cut (0=disable, -1=read SHORTS_COUNT env or default 5)",
     )
     parser.add_argument(
+        "--qc-only",
+        action="store_true",
+        help="Validate episode and render only QC contact sheet (~30s fast preview)",
+    )
+    parser.add_argument(
         "--test-bench",
         action="store_true",
         help="Run synthetic in-memory CPU benchmark without external assets",
@@ -127,6 +136,8 @@ def resolve_dirs(carton_dir="", ep_name=""):
 # ---- Per-Worker Asset Caches ----
 _ASSETS_DIR = ""
 _EP_DIR = ""
+_CUSTOM_ROLES = {}
+_SCENE_SPECS = {}
 _BG_CACHE = {}
 _SPRITE_RAW_CACHE = {}
 _SPRITE_SIZE_CACHE = {}
@@ -144,25 +155,72 @@ _ASSET_SEARCH_SUBS = [
     "demo_02_bach_dang_bo_doi",
 ]
 
-def init_worker(assets_dir, ep_dir):
-    global _ASSETS_DIR, _EP_DIR
+
+def init_worker(assets_dir, ep_dir, custom_roles=None, scene_specs=None):
+    global _ASSETS_DIR, _EP_DIR, _CUSTOM_ROLES, _SCENE_SPECS
     _ASSETS_DIR = assets_dir
     _EP_DIR = ep_dir
+    _CUSTOM_ROLES = custom_roles or {}
+    _SCENE_SPECS = scene_specs or {}
+
 
 def find_asset_optional(filename):
     if not filename:
         return None
+    if os.path.isabs(filename) and os.path.exists(filename):
+        return filename
     ep_base = os.path.basename(_EP_DIR) if _EP_DIR else ""
-    search_subs = [""] + ([ep_base] if ep_base else []) + _ASSET_SEARCH_SUBS[1:]
+    ep_assets_rel = os.path.join(ep_base, "assets") if ep_base else ""
+    search_subs = [""] + ([ep_assets_rel, ep_base] if ep_base else []) + _ASSET_SEARCH_SUBS[1:]
     for sub in search_subs:
         p = os.path.join(_ASSETS_DIR, sub, filename) if sub else os.path.join(_ASSETS_DIR, filename)
         if os.path.exists(p):
             return p
     if _EP_DIR:
-        p2 = os.path.join(_EP_DIR, filename)
-        if os.path.exists(p2):
-            return p2
+        for cand in (os.path.join(_EP_DIR, "assets", filename), os.path.join(_EP_DIR, filename)):
+            if os.path.exists(cand):
+                return cand
     return None
+
+
+def resolve_audio_path(audio_dir, af):
+    for cand in (
+        os.path.join(audio_dir, af),
+        os.path.join(audio_dir, "voice", af),
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return os.path.join(audio_dir, af)
+
+
+def resolve_foley_path(sfx_root, assets_dir, file_rel, locale="vi"):
+    base = os.path.basename(file_rel)
+    cands = [
+        os.path.join(sfx_root, file_rel),
+        os.path.join(sfx_root, "vocal_foley", base),
+    ]
+    if assets_dir:
+        cands.extend([
+            os.path.join(assets_dir, "Share_Core", "vocal_foley", locale, base),
+            os.path.join(assets_dir, "Share_Core", "vocal_foley", file_rel),
+        ])
+    for cand in cands:
+        if os.path.isfile(cand):
+            return cand
+    return cands[0]
+
+
+def resolve_sfx_path(sfx_root, ep_dir, file_rel):
+    cands = [os.path.join(sfx_root, file_rel)]
+    if ep_dir:
+        cands.extend([
+            os.path.join(ep_dir, "assets", file_rel),
+            os.path.join(ep_dir, file_rel),
+        ])
+    for cand in cands:
+        if os.path.isfile(cand):
+            return cand
+    return cands[0]
 
 def get_bg(filename, crop_margin=0.025, fallback_hex="#FFF8E7"):
     if filename not in _BG_CACHE:
@@ -353,8 +411,8 @@ ROLE_SPEC = {
     "host":          {"armor": "armor_nong_dan_ao_nau_hq.png",  "hat": "hat_khan_dong_hq.png",      "beard": None,                 "glasses": "glasses_ram_den.png","prop": "prop_ly_tra_da.png",        "skin": "#F5CBA7", "fallback": "#8E5A2B"},
 }
 
-def paste_hq_character(rgb_img, cx, cy, scale=1.0, role="ngoquyen", mood="smug", talk=0.0, facing=1, t=0.0, dead=False, prop_override=None, show_prop=True):
-    spec = ROLE_SPEC.get(role, ROLE_SPEC["ngoquyen"])
+def paste_hq_character(rgb_img, cx, cy, scale=1.0, role="ngoquyen", mood="smug", talk=0.0, facing=1, t=0.0, dead=False, prop_override=None, show_prop=True, role_spec_override=None):
+    spec = role_spec_override if role_spec_override is not None else ROLE_SPEC.get(role, ROLE_SPEC["ngoquyen"])
     bounce = -abs(math.sin(t * 14.0)) * 7.0 * min(1.0, talk * 1.5) if not dead else 0.0
     by = cy + bounce
     flip = (facing < 0)
@@ -1070,11 +1128,22 @@ RENDERERS = {
     "SCENE_13": render_s13, "SCENE_14": render_s14, "SCENE_15": render_s15, "SCENE_16": render_s16,
 }
 
+def render_scene_frame(sid, t, dur, env):
+    spec = _SCENE_SPECS.get(sid)
+    if spec and spec.get("shots"):
+        roles = cartoon_declarative.merge_roles(ROLE_SPEC, _CUSTOM_ROLES)
+        return cartoon_declarative.render_declarative_scene(
+            spec, t, dur, env, sys.modules[__name__], role_map=roles
+        )
+    if sid in RENDERERS:
+        return RENDERERS[sid](t, dur, env)
+    raise KeyError(f"Unknown scene renderer id: {sid}")
+
+
 def render_scene_worker(args):
     sid, sdur, env_list, clip_path = args
     t0 = time.time()
     nf = int(round(sdur * FPS))
-    fn = RENDERERS[sid]
     cmd = [
         "ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
         "-s", f"{W}x{H}", "-pix_fmt", "rgb24", "-r", str(FPS), "-i", "-",
@@ -1084,7 +1153,7 @@ def render_scene_worker(args):
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     for f in range(nf):
-        rgb = fn(f / FPS, sdur, float(env_list[min(f, len(env_list) - 1)]))
+        rgb = render_scene_frame(sid, f / FPS, sdur, float(env_list[min(f, len(env_list) - 1)]))
         proc.stdin.write(rgb.tobytes())
     proc.stdin.close()
     err = proc.stderr.read()
@@ -1110,25 +1179,25 @@ def run_synthetic_benchmark(workers=0):
     )
 
 
-def validate_episode_inputs(sb, audio_dir, sfx_root):
+def validate_episode_inputs(sb, audio_dir, sfx_root, assets_dir=""):
     """Fail fast if any storyboard scene renderer, audio, foley, or SFX file is missing."""
+    locale = sb.get("locale", "vi")
     missing_errors = []
     for sc in sb.get("scenes", []):
         sid = sc.get("id", "<missing>")
-        if sid not in RENDERERS:
-            missing_errors.append(f"Unknown scene renderer id: {sid}")
+        has_shots = isinstance(sc.get("shots"), list) and len(sc.get("shots")) > 0
+        if not has_shots and sid not in RENDERERS:
+            missing_errors.append(f"Unknown scene renderer id (and no declarative shots): {sid}")
         for af in sc.get("audio", []):
-            ap = os.path.join(audio_dir, af)
+            ap = resolve_audio_path(audio_dir, af)
             if not os.path.isfile(ap):
                 missing_errors.append(f"Missing scene audio ({sid}): {ap}")
         for fo in sc.get("foley", []):
-            f_rel = fo["file"]
-            fp1 = os.path.join(sfx_root, f_rel)
-            fp2 = os.path.join(sfx_root, "vocal_foley", os.path.basename(f_rel))
-            if not os.path.isfile(fp1) and not os.path.isfile(fp2):
-                missing_errors.append(f"Missing foley audio ({sid}): {fp1}")
+            fp = resolve_foley_path(sfx_root, assets_dir, fo["file"], locale=locale)
+            if not os.path.isfile(fp):
+                missing_errors.append(f"Missing foley audio ({sid}): {fp}")
         for sx in sc.get("sfx", []):
-            sp = os.path.join(sfx_root, sx["file"])
+            sp = resolve_sfx_path(sfx_root, audio_dir, sx["file"])
             if not os.path.isfile(sp):
                 missing_errors.append(f"Missing sfx audio ({sid}): {sp}")
     if missing_errors:
@@ -1137,12 +1206,37 @@ def validate_episode_inputs(sb, audio_dir, sfx_root):
         )
 
 
+def _save_qc_sheets(sb, seg_durs, assets_dir, ep_dir, out_dir):
+    custom_roles = sb.get("roles") or {}
+    scene_specs = {sc["id"]: sc for sc in sb.get("scenes", []) if "id" in sc}
+    init_worker(assets_dir, ep_dir, custom_roles=custom_roles, scene_specs=scene_specs)
+    scenes = sb.get("scenes", [])
+    n_sc = len(scenes)
+    rows = max(3, int(math.ceil(max(1, n_sc) / 4.0)))
+    sheet = Image.new("RGB", (426 * 4, 240 * rows), (20, 20, 20))
+    for idx, sc in enumerate(scenes):
+        dur_sc = seg_durs[idx] if idx < len(seg_durs) else 30.0
+        t_sample = float(sc.get("qc_at", min(15.0, dur_sc * 0.5)))
+        im = render_scene_frame(sc["id"], t_sample, dur_sc, 0.6).resize((426, 240), Image.LANCZOS)
+        sheet.paste(im, ((idx % 4) * 426, (idx // 4) * 240))
+    qc_generic = os.path.join(out_dir, "qc_scenes.png")
+    qc_numbered = os.path.join(out_dir, f"qc_{n_sc}scenes.png")
+    sheet.save(qc_generic)
+    if qc_numbered != qc_generic:
+        shutil.copyfile(qc_generic, qc_numbered)
+    if n_sc == 16:
+        shutil.copyfile(qc_generic, os.path.join(out_dir, "qc_12scenes.png"))
+    print(f"[QC] Saved {qc_generic} and {qc_numbered}")
+    return qc_generic
+
+
 def main(argv=None):
     args = parse_args(argv)
     if args.test_bench:
         run_synthetic_benchmark(workers=args.workers)
         return
 
+    qc_only = args.qc_only or os.environ.get("QC_ONLY") == "1"
     t_start = time.time()
     dirs = resolve_dirs(carton_dir=args.carton_dir, ep_name=args.ep_name)
     ep_dir, audio_dir, sfx_root, assets_dir, out_dir = (
@@ -1151,21 +1245,42 @@ def main(argv=None):
     with open(os.path.join(ep_dir, "storyboard.json"), "r", encoding="utf-8") as f:
         sb = json.load(f)
 
-    validate_episode_inputs(sb, audio_dir, sfx_root)
+    validate_episode_inputs(sb, audio_dir, sfx_root, assets_dir=assets_dir)
+
+    locale = sb.get("locale", "vi")
+    custom_roles = sb.get("roles") or {}
+    scene_specs = {sc["id"]: sc for sc in sb.get("scenes", []) if "id" in sc}
+
+    if qc_only:
+        seg_durs_qc = []
+        for sc in sb["scenes"]:
+            if sc.get("audio"):
+                parts = [load_audio_any(resolve_audio_path(audio_dir, af), norm_peak=0.88) for af in sc["audio"]]
+                joined = np.concatenate(parts) if len(parts) > 1 else parts[0]
+                seg_durs_qc.append(max(1.0, len(joined) / SR))
+            else:
+                seg_durs_qc.append(float(sc.get("dur", 30.0)))
+        _save_qc_sheets(sb, seg_durs_qc, assets_dir, ep_dir, out_dir)
+        print(f"[QC-ONLY] Done in {time.time() - t_start:.1f}s")
+        return
 
     # 1. Build master audio track (100% original TTS + original Share_SFX_Cartoon foley/SFX!)
     seg_audios, seg_envs, seg_durs, offsets = [], [], [], []
     cur_t, gap = 0.0, 0.18
     mute_ranges = []
     for sc in sb["scenes"]:
-        parts = [load_audio_any(os.path.join(audio_dir, af), norm_peak=0.88) for af in sc["audio"]]
+        parts = [load_audio_any(resolve_audio_path(audio_dir, af), norm_peak=0.88) for af in sc["audio"]]
         joined = np.concatenate(parts) if len(parts) > 1 else parts[0]
         seg_audios.append(joined)
         d = len(joined) / SR
         seg_durs.append(d)
         seg_envs.append(compute_envelope(joined, FPS).tolist())
         offsets.append(cur_t)
-        if sc["id"] in ("SCENE_05", "SCENE_11"):
+        if isinstance(sc.get("mute_bgm"), list) and len(sc["mute_bgm"]) >= 2:
+            mute_ranges.append((cur_t + float(sc["mute_bgm"][0]), cur_t + float(sc["mute_bgm"][1])))
+        elif sc.get("mute_bgm_tail") is not None:
+            mute_ranges.append((cur_t + max(0.0, d - float(sc["mute_bgm_tail"])), cur_t + d))
+        elif not sc.get("shots") and sc["id"] in ("SCENE_05", "SCENE_11"):
             mute_ranges.append((cur_t + max(0.0, d - 16.0), cur_t + d))
         cur_t += d + gap
 
@@ -1178,12 +1293,10 @@ def main(argv=None):
         off = offsets[idx]
         mix_sfx(master, seg_audios[idx], off)
         for fo in sc.get("foley", []):
-            p = os.path.join(sfx_root, fo["file"])
-            if not os.path.exists(p):
-                p = os.path.join(sfx_root, "vocal_foley", os.path.basename(fo["file"]))
+            p = resolve_foley_path(sfx_root, assets_dir, fo["file"], locale=locale)
             mix_sfx(master, load_audio_any(p, norm_peak=fo.get("vol", 0.58)), off + fo["at"])
         for sx in sc.get("sfx", []):
-            p = os.path.join(sfx_root, sx["file"])
+            p = resolve_sfx_path(sfx_root, ep_dir, sx["file"])
             mix_sfx(master, load_audio_any(p, norm_peak=sx.get("vol", 0.42)), off + sx["at"])
         for bt in sc.get("bleep_at", []):
             mix_sfx(master, sfx_bleep(), off + bt)
@@ -1199,14 +1312,18 @@ def main(argv=None):
     # 2. Parallel render all scenes across CPU cores!
     workers = args.workers if args.workers > 0 else max(1, min(4, os.cpu_count() or 2))
     n_sc = len(sb["scenes"])
-    print(f"[TURBO v4 HQ] Render song song {n_sc} cảnh ({total_dur/60:.1f} phút) với {workers} luồng CPU @ {FPS}fps -> upscale 1080p...")
+    print(f"[TURBO v5] Render song song {n_sc} cảnh ({total_dur/60:.1f} phút) với {workers} luồng CPU @ {FPS}fps -> upscale 1080p...")
     jobs, clip_paths = [], []
     for idx, sc in enumerate(sb["scenes"]):
         cp = os.path.join(tmp_dir, f"{sc['id']}.mp4")
         clip_paths.append(cp)
         jobs.append((sc["id"], seg_durs[idx] + gap, seg_envs[idx], cp))
 
-    with ProcessPoolExecutor(max_workers=workers, initializer=init_worker, initargs=(assets_dir, ep_dir)) as ex:
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        initializer=init_worker,
+        initargs=(assets_dir, ep_dir, custom_roles, scene_specs),
+    ) as ex:
         for sid, nf, dt in ex.map(render_scene_worker, jobs):
             print(f"  [OK] {sid} ({nf} frames) in {dt:.1f}s")
 
@@ -1224,18 +1341,9 @@ def main(argv=None):
     ], check=True)
     print(f"\n[DONE] Rendered 1080p MP4 in {(time.time()-t_start)/60:.1f} min -> {out_mp4}")
 
-    # 4. Generate 16-scene (4x4) QC contact sheet + qc_12scenes.png compatibility copy
+    # 4. Generate QC contact sheets
     try:
-        init_worker(assets_dir, ep_dir)
-        rows = max(3, int(math.ceil(n_sc / 4.0)))
-        sheet = Image.new("RGB", (426 * 4, 240 * rows), (20, 20, 20))
-        for idx, sc in enumerate(sb["scenes"]):
-            im = RENDERERS[sc["id"]](min(15.0, seg_durs[idx] * 0.5), seg_durs[idx], 0.6).resize((426, 240), Image.LANCZOS)
-            sheet.paste(im, ((idx % 4) * 426, (idx // 4) * 240))
-        qc16 = os.path.join(out_dir, "qc_16scenes.png")
-        sheet.save(qc16)
-        shutil.copyfile(qc16, os.path.join(out_dir, "qc_12scenes.png"))
-        print(f"[QC] Saved {qc16}")
+        _save_qc_sheets(sb, seg_durs, assets_dir, ep_dir, out_dir)
     except Exception as e:
         print("[QC NOTE]", e)
 

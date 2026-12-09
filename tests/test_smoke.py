@@ -40,21 +40,41 @@ FORBIDDEN_TOKENS = [
 def _tracked_text_files():
     files = [
         REPO_ROOT / "su_viet_cartoon_turbo.py",
+        REPO_ROOT / "cartoon_declarative.py",
+        REPO_ROOT / "cartoon_validator.py",
         REPO_ROOT / "cartoon_shorts.py",
         REPO_ROOT / "README.md",
         REPO_ROOT / "requirements.txt",
         REPO_ROOT / "requirements-dev.txt",
+        REPO_ROOT / "docs" / "SKILL.md",
+        REPO_ROOT / "docs" / "GEMINI_WEB_PROMPT.md",
+        REPO_ROOT / "schema" / "storyboard.schema.json",
+        REPO_ROOT / "examples" / "Ep_Template_storyboard_v3.json",
     ]
     files.extend(sorted(WORKFLOWS_DIR.glob("*.yml")))
     return files
 
 
 def test_python_syntax_compiles(tmp_path):
-    for name in ("su_viet_cartoon_turbo.py", "cartoon_shorts.py"):
+    for name in (
+        "su_viet_cartoon_turbo.py",
+        "cartoon_declarative.py",
+        "cartoon_validator.py",
+        "cartoon_shorts.py",
+    ):
         target = REPO_ROOT / name
         cfile = tmp_path / f"{name}c"
         py_compile.compile(str(target), cfile=str(cfile), doraise=True)
         assert cfile.is_file()
+
+
+def test_schema_and_template_valid_json():
+    schema = json.loads((REPO_ROOT / "schema" / "storyboard.schema.json").read_text(encoding="utf-8"))
+    assert "scenes" in schema.get("required", [])
+    tpl = json.loads((REPO_ROOT / "examples" / "Ep_Template_storyboard_v3.json").read_text(encoding="utf-8"))
+    assert tpl["episode_id"]
+    assert len(tpl["scenes"]) >= 3
+    assert all("shots" in sc for sc in tpl["scenes"])
 
 
 def test_no_private_ids_or_internal_paths():
@@ -82,6 +102,8 @@ def test_workflows_valid_yaml_and_safe():
 
     render_raw = (WORKFLOWS_DIR / "su_viet_cartoon_factory.yml").read_text(encoding="utf-8")
     assert "upload-artifact" not in render_raw, "Outputs must go straight to Drive, never GitHub Artifacts"
+    assert "cartoon_validator.py" in render_raw
+    assert "qc_only" in render_raw
     render_wf = yaml.safe_load(render_raw)
     assert "concurrency" in render_wf
     assert render_wf["jobs"]["render-cartoon"]["timeout-minutes"] >= 60
@@ -280,3 +302,124 @@ def test_shorts_selection_and_render(tmp_path):
         streams = json.loads(probe.stdout)["streams"]
         assert streams[0]["width"] == 1080
         assert streams[0]["height"] == 1920
+
+
+def test_validator_and_declarative_rendering(tmp_path):
+    pytest.importorskip("PIL")
+    from PIL import Image
+
+    import cartoon_declarative
+    import cartoon_validator
+    import su_viet_cartoon_turbo as engine
+
+    carton = tmp_path / "carton"
+    ep = carton / "Ep02_Test"
+    (ep / "voice").mkdir(parents=True)
+    (ep / "assets").mkdir(parents=True)
+    (carton / "Share_SFX_Cartoon" / "vocal_foley").mkdir(parents=True)
+
+    for wname in ("s01.wav", "s02.wav"):
+        with wave.open(str(ep / "voice" / wname), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(engine.SR)
+            wf.writeframes(b"\x00\x00" * (engine.SR // 5))
+
+    with wave.open(str(carton / "Share_SFX_Cartoon" / "vocal_foley" / "sfx_vo_dui_bop.wav"), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(engine.SR)
+        wf.writeframes(b"\x00\x00" * (engine.SR // 10))
+
+    Image.new("RGB", (64, 64), (240, 220, 180)).save(ep / "assets" / "custom_bg.png")
+    Image.new("RGBA", (32, 32), (255, 0, 0, 255)).save(ep / "assets" / "custom_prop.png")
+
+    sb = {
+        "episode_id": "Ep02_Test",
+        "locale": "vi",
+        "roles": {
+            "hero": {
+                "armor": None,
+                "hat": None,
+                "beard": None,
+                "glasses": None,
+                "prop": "custom_prop.png",
+                "skin": "#F5CBA7",
+                "fallback": "#B03A2E",
+            }
+        },
+        "scenes": [
+            {
+                "id": "SCENE_01",
+                "title": "Cold Open",
+                "audio": ["voice/s01.wav"],
+                "foley": [{"file": "vocal_foley/sfx_vo_dui_bop.wav", "at": 0.05}],
+                "screen_shake_at": [0.1],
+                "shots": [
+                    {
+                        "from": 0.0,
+                        "bg": "custom_bg.png",
+                        "sprites": [{"file": "custom_prop.png", "x": 300, "y": 200, "width": 60, "bob": 4.0}],
+                        "characters": [{"role": "hero", "x": 640, "y": 480, "mood": "shout", "talk": True}],
+                        "effects": [{"type": "rain", "count": 10}],
+                        "bubbles": [{"x": 400, "y": 200, "text": "GÁY SỚM!", "at": 0.0}],
+                        "pills": [{"x": 640, "y": 50, "text": "TEST PILL"}],
+                        "stamps": [{"x": 640, "y": 200, "text": "OK!", "at": 0.0}],
+                    }
+                ],
+            },
+            {
+                "id": "SCENE_02",
+                "title": "Generic Map",
+                "audio": ["voice/s02.wav"],
+                "shots": [
+                    {
+                        "from": 0.0,
+                        "map": {
+                            "bg": "custom_bg.png",
+                            "land_color": "#5C874C",
+                            "water_paths": [{"points": [[100, 600], [900, 200]], "width": 40}],
+                            "zones": [{"x": 300, "y": 300, "w": 120, "h": 60, "label": "AMBUSH"}],
+                            "arrows": [{"from": [100, 500], "to": [500, 350], "at": 0.0}],
+                            "markers": [{"x": 500, "y": 350, "style": "x_cross", "text": "TRAP"}],
+                        },
+                    }
+                ],
+            },
+        ],
+    }
+    sb_path = ep / "storyboard.json"
+    sb_path.write_text(json.dumps(sb, ensure_ascii=False), encoding="utf-8")
+
+    warns, fails, _ = cartoon_validator.validate_episode(str(carton), "Ep02_Test", strict=True)
+    assert warns == [] and fails == []
+
+    # Duplicate audio triggers warning (and failure in strict mode)
+    sb_dup = json.loads(json.dumps(sb))
+    sb_dup["scenes"][1]["audio"] = ["voice/s01.wav"]
+    sb_path.write_text(json.dumps(sb_dup, ensure_ascii=False), encoding="utf-8")
+    warns_d, fails_d, _ = cartoon_validator.validate_episode(str(carton), "Ep02_Test", strict=False)
+    assert len(warns_d) == 1 and fails_d == []
+    _, fails_ds, _ = cartoon_validator.validate_episode(str(carton), "Ep02_Test", strict=True)
+    assert len(fails_ds) == 1
+
+    # Blacklisted asset fails
+    sb_bad = json.loads(json.dumps(sb))
+    sb_bad["scenes"][0]["shots"][0]["bg"] = "bg_ngo_quyen_strategy.png"
+    sb_path.write_text(json.dumps(sb_bad, ensure_ascii=False), encoding="utf-8")
+    _, fails_b, _ = cartoon_validator.validate_episode(str(carton), "Ep02_Test", strict=False)
+    assert any("Blacklisted" in msg for msg in fails_b)
+
+    # Restore valid storyboard and test Cairo declarative rendering + --qc-only
+    sb_path.write_text(json.dumps(sb, ensure_ascii=False), encoding="utf-8")
+    pytest.importorskip("cairo")
+    engine.init_worker(str(carton), str(ep), custom_roles=sb["roles"], scene_specs={s["id"]: s for s in sb["scenes"]})
+    roles = cartoon_declarative.merge_roles(engine.ROLE_SPEC, sb["roles"])
+    for sc in sb["scenes"]:
+        im = cartoon_declarative.render_declarative_scene(sc, 0.15, 5.0, 0.7, engine, role_map=roles)
+        assert im.size == (engine.W, engine.H)
+        assert im.mode == "RGB"
+
+    engine.main(["--carton-dir", str(carton), "--ep-name", "Ep02_Test", "--qc-only"])
+    assert (ep / "qc_scenes.png").is_file()
+    assert (ep / "qc_2scenes.png").is_file()
