@@ -3,8 +3,7 @@ import json
 import os
 import sys
 
-import cartoon_declarative
-import su_viet_cartoon_turbo as engine
+from factory import engine
 
 BLACKLISTED_ASSETS = {
     "bg_ngo_quyen_strategy.png",
@@ -12,7 +11,7 @@ BLACKLISTED_ASSETS = {
 
 
 def validate_episode(carton_dir, ep_name, strict=False):
-    """Validate storyboard.json and all referenced assets for an episode.
+    """Validate a v6.0 storyboard.json and all referenced assets for an episode.
 
     Returns (warnings, failures, summary_dict).
     """
@@ -40,11 +39,10 @@ def validate_episode(carton_dir, ep_name, strict=False):
     locale = sb.get("locale", "vi")
     sfx_root = os.path.join(carton_dir, "Share_SFX_Cartoon")
     custom_roles = sb.get("roles") or {}
-    merged_roles = cartoon_declarative.merge_roles(engine.ROLE_SPEC, custom_roles)
+    merged_roles = engine.merge_roles(custom_roles)
 
-    engine.init_worker(carton_dir, ep_dir, custom_roles=custom_roles, scene_specs={})
+    engine.init_worker(carton_dir, ep_dir, custom_roles=custom_roles)
 
-    # Validate custom role asset files
     if isinstance(custom_roles, dict):
         for rname, rspec in custom_roles.items():
             if not isinstance(rspec, dict):
@@ -74,23 +72,22 @@ def validate_episode(carton_dir, ep_name, strict=False):
             failures.append(f"Duplicate scene id: {sid}")
         seen_ids.add(sid)
 
-        shots = sc.get("shots")
-        has_shots = isinstance(shots, list) and len(shots) > 0
-        if not has_shots and sid not in engine.RENDERERS:
-            failures.append(f"Scene {sid} has no declarative 'shots' and no built-in renderer")
+        phases = sc.get("phases")
+        if not isinstance(phases, list) or not phases:
+            failures.append(f"Scene {sid} missing non-empty 'phases' list")
+            continue
 
-        audio_list = sc.get("audio")
-        if not isinstance(audio_list, list) or not audio_list:
-            failures.append(f"Scene {sid} missing non-empty 'audio' list")
+        af_raw = sc.get("audio")
+        audio_list = af_raw if isinstance(af_raw, list) else ([af_raw] if isinstance(af_raw, str) and af_raw else [])
+        if not audio_list:
+            failures.append(f"Scene {sid} missing non-empty 'audio'")
         else:
             for af in audio_list:
                 ap = engine.resolve_audio_path(ep_dir, af)
                 if not os.path.isfile(ap):
                     failures.append(f"Missing audio ({sid}): {ap}")
                 if af in seen_audio and not allow_dup_audio:
-                    warnings.append(
-                        f"Duplicate audio file '{af}' reused in {seen_audio[af]} and {sid}"
-                    )
+                    warnings.append(f"Duplicate audio file '{af}' reused in {seen_audio[af]} and {sid}")
                 else:
                     seen_audio[af] = sid
 
@@ -106,52 +103,34 @@ def validate_episode(carton_dir, ep_name, strict=False):
             if not s_rel or not os.path.isfile(sp):
                 failures.append(f"Missing sfx ({sid}): {s_rel}")
 
-        if has_shots:
-            prev_from = -1.0
-            for s_idx, sh in enumerate(shots):
-                if not isinstance(sh, dict):
-                    failures.append(f"Scene {sid} shot[{s_idx}] must be an object")
-                    continue
-                sh_from = float(sh.get("from", 0.0))
-                if sh_from < 0.0:
-                    failures.append(f"Scene {sid} shot[{s_idx}] has negative 'from': {sh_from}")
-                if sh_from < prev_from:
-                    failures.append(
-                        f"Scene {sid} shot[{s_idx}] 'from' ({sh_from}) is out of order (< {prev_from})"
-                    )
-                prev_from = sh_from
+        for p_idx, ph in enumerate(phases):
+            if not isinstance(ph, dict):
+                failures.append(f"Scene {sid} phase[{p_idx}] must be an object")
+                continue
 
-                bg = sh.get("bg")
-                if bg:
-                    if os.path.basename(bg) in BLACKLISTED_ASSETS:
-                        failures.append(f"Blacklisted anachronistic background '{bg}' in {sid} shot[{s_idx}]")
-                    elif engine.find_asset_optional(bg) is None:
-                        failures.append(f"Missing background '{bg}' in {sid} shot[{s_idx}]")
+            bg = ph.get("bg")
+            if bg:
+                if os.path.basename(bg) in BLACKLISTED_ASSETS:
+                    failures.append(f"Blacklisted anachronistic background '{bg}' in {sid} phase[{p_idx}]")
+                elif engine.find_asset_optional(bg) is None:
+                    failures.append(f"Missing background '{bg}' in {sid} phase[{p_idx}]")
 
-                map_cfg = sh.get("map")
-                if isinstance(map_cfg, dict) and map_cfg.get("bg"):
-                    mbg = map_cfg["bg"]
-                    if os.path.basename(mbg) in BLACKLISTED_ASSETS:
-                        failures.append(f"Blacklisted map background '{mbg}' in {sid} shot[{s_idx}]")
-                    elif engine.find_asset_optional(mbg) is None:
-                        failures.append(f"Missing map background '{mbg}' in {sid} shot[{s_idx}]")
+            for sp in ph.get("sprites") or []:
+                sf = sp.get("file", "")
+                if not sf:
+                    failures.append(f"Empty sprite filename in {sid} phase[{p_idx}]")
+                elif os.path.basename(sf) in BLACKLISTED_ASSETS:
+                    failures.append(f"Blacklisted sprite '{sf}' in {sid} phase[{p_idx}]")
+                elif engine.find_asset_optional(sf) is None:
+                    failures.append(f"Missing sprite '{sf}' in {sid} phase[{p_idx}]")
 
-                for sp in sh.get("sprites") or []:
-                    sf = sp.get("file", "")
-                    if not sf:
-                        failures.append(f"Empty sprite filename in {sid} shot[{s_idx}]")
-                    elif os.path.basename(sf) in BLACKLISTED_ASSETS:
-                        failures.append(f"Blacklisted sprite '{sf}' in {sid} shot[{s_idx}]")
-                    elif engine.find_asset_optional(sf) is None:
-                        failures.append(f"Missing sprite '{sf}' in {sid} shot[{s_idx}]")
-
-                for ch in sh.get("characters") or []:
-                    rname = ch.get("role", "")
-                    if rname not in merged_roles:
-                        failures.append(f"Unknown character role '{rname}' in {sid} shot[{s_idx}]")
-                    prop_ov = ch.get("prop")
-                    if prop_ov and engine.find_asset_optional(prop_ov) is None:
-                        failures.append(f"Missing character prop '{prop_ov}' in {sid} shot[{s_idx}]")
+            for ch in ph.get("characters") or []:
+                rname = ch.get("role", "")
+                if rname not in merged_roles:
+                    failures.append(f"Unknown character role '{rname}' in {sid} phase[{p_idx}]")
+                prop_ov = ch.get("prop_override")
+                if prop_ov and engine.find_asset_optional(prop_ov) is None:
+                    failures.append(f"Missing character prop '{prop_ov}' in {sid} phase[{p_idx}]")
 
     if strict and warnings:
         failures.extend([f"[STRICT] {w}" for w in warnings])
@@ -161,7 +140,7 @@ def validate_episode(carton_dir, ep_name, strict=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Pre-flight validator for Su Viet Cartoon episodes")
+    parser = argparse.ArgumentParser(description="Pre-flight validator for Su Viet Cartoon v6.0 episodes")
     parser.add_argument("--carton-dir", required=True, help="Root carton directory")
     parser.add_argument("--ep-name", required=True, help="Episode directory name")
     parser.add_argument("--strict", action="store_true", help="Treat warnings as failures")

@@ -40,4 +40,4 @@ jobs:
       - name: Run pytest suite (Workflow + Security + Cairo + FFmpeg E2E)
         run: |
           python -m pytest -v --durations=10
-          python su_viet_cartoon_turbo.py --test-bench
+          python -m factory.engine --test-bench
