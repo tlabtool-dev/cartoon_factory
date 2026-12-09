@@ -174,7 +174,7 @@ jobs:
           CARTON_DIR: /tmp/carton_work
           EP_NAME: ${{ github.event.inputs.episode_name }}
           SHORTS_COUNT: ${{ github.event.inputs.shorts_count || '5' }}
-          QC_ONLY: ${{ github.event.inputs.qc_only && '1' || '0' }}
+          QC_ONLY: ${{ github.event.inputs.qc_only == 'true' && '1' || '0' }}
           CI_HEADLESS: "1"
         run: |
           python3 -m factory.engine
