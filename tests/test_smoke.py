@@ -1,4 +1,5 @@
 import json
+import math
 import pathlib
 import py_compile
 import shutil
@@ -92,6 +93,13 @@ def test_cairo_audio_and_procedural_scenes(tmp_path):
 
     bgm = engine.make_quirky_bgm(1.0, [(0.2, 0.5)])
     assert len(bgm) == engine.SR
+
+    dur_frac = 1.9999999
+    master = np.zeros(int(math.ceil(dur_frac * engine.SR)), dtype=np.float32)
+    bgm_frac = engine.make_quirky_bgm(dur_frac, [(0.2, 0.5)])
+    assert len(bgm_frac) == len(master)
+    master += bgm_frac
+    assert len(engine.make_quirky_bgm(dur_frac, [], n_samples=len(master))) == len(master)
 
     for sid, t_val in [("SCENE_02", 1.0), ("SCENE_09", 1.0), ("SCENE_11", 21.0)]:
         im = engine.RENDERERS[sid](t_val, 25.0, 0.5)

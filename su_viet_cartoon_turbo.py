@@ -246,8 +246,8 @@ def sfx_fanfare(dur=1.4, vol=0.26):
     return (sig * vol).astype(np.float32)
 
 
-def make_quirky_bgm(total_dur, mute_ranges):
-    n = int(SR * total_dur)
+def make_quirky_bgm(total_dur, mute_ranges, n_samples=None):
+    n = int(n_samples) if n_samples is not None else int(math.ceil(total_dur * SR))
     bgm = np.zeros(n, dtype=np.float32)
     beat = 60.0 / 118.0
     pattern = [
@@ -265,6 +265,8 @@ def make_quirky_bgm(total_dur, mute_ranges):
                 break
             i0 = int(ts * SR)
             nl = min(int(0.24 * SR), n - i0)
+            if nl <= 0:
+                break
             tt = np.arange(nl) / SR
             bgm[i0 : i0 + nl] += (
                 (np.sin(2 * np.pi * freq * tt) + 0.25 * np.sin(4 * np.pi * freq * tt))
@@ -1213,8 +1215,9 @@ def main(argv=None):
         cur_t += d + gap
 
     total_dur = cur_t + 0.4
-    master = np.zeros(int(math.ceil(total_dur * SR)), dtype=np.float32)
-    master += make_quirky_bgm(total_dur, mute_ranges)
+    n_master = int(math.ceil(total_dur * SR))
+    master = np.zeros(n_master, dtype=np.float32)
+    master += make_quirky_bgm(total_dur, mute_ranges, n_samples=n_master)
     for idx, sc in enumerate(sb["scenes"]):
         off = offsets[idx]
         mix_sfx(master, seg_audios[idx], off)
