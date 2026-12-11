@@ -1,0 +1,184 @@
+name: Su Viet Cartoon Native 9:16 Shorts Factory
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cartoon-native-shorts-${{ github.event.inputs.episode_name }}
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      episode_name:
+        description: "Ten thu muc tap trong carton/ (vd: Ep01_Bach_Dang_938_v7 hoac Ep01_Bach_Dang_938)"
+        required: true
+        type: string
+        default: "Ep01_Bach_Dang_938_v7"
+      carton_folder_id:
+        description: "Google Drive Folder ID cua carton/ (de trong se dung vars.CARTON_FOLDER_ID hoac secrets.CARTON_FOLDER_ID)"
+        required: false
+        type: string
+        default: ""
+      scene_ids:
+        description: "Cac SCENE dung lai thanh Short 9:16 goc (cach nhau dau phay)"
+        required: false
+        type: string
+        default: "SCENE_01,SCENE_05,SCENE_06,SCENE_10,SCENE_12"
+      max_dur_s:
+        description: "Thoi luong toi da moi Short (giay, toi da 58)"
+        required: false
+        type: string
+        default: "56"
+      qc_only:
+        description: "Chi xuat anh QC 9:16 de duyet bo cuc nhan vat/bong bong truoc khi render full (~15s)"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  render-native-shorts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-3.11-cartoon-native-shorts-v1
+          restore-keys: |
+            ${{ runner.os }}-pip-3.11-cartoon-native-shorts-
+
+      - name: Install system deps (FFmpeg, Cairo, Vietnamese fonts, rclone) & Python deps
+        run: |
+          PKGS=""
+          command -v ffmpeg >/dev/null 2>&1 || PKGS="$PKGS ffmpeg"
+          command -v rclone >/dev/null 2>&1 || PKGS="$PKGS rclone"
+          dpkg -s libcairo2-dev >/dev/null 2>&1 || PKGS="$PKGS libcairo2-dev"
+          dpkg -s pkg-config >/dev/null 2>&1 || PKGS="$PKGS pkg-config"
+          dpkg -s fonts-dejavu-core >/dev/null 2>&1 || PKGS="$PKGS fonts-dejavu-core"
+          dpkg -s fonts-noto-core >/dev/null 2>&1 || PKGS="$PKGS fonts-noto-core"
+          if [ -n "$PKGS" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq $PKGS
+          fi
+          pip install -q pycairo pillow numpy
+          python3 -c "import cairo, PIL, numpy; print('Native 9:16 Shorts deps OK')"
+
+      - name: Configure rclone & resolve CARTON_FOLDER_ID
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          INPUT_FOLDER_ID: ${{ github.event.inputs.carton_folder_id }}
+          VAR_FOLDER_ID: ${{ vars.CARTON_FOLDER_ID }}
+          SECRET_FOLDER_ID: ${{ secrets.CARTON_FOLDER_ID }}
+        run: |
+          python3 - << 'EOF'
+          import configparser
+          import os
+          from pathlib import Path
+
+          conf_raw = os.environ.get("RCLONE_CONF", "").strip()
+          if not conf_raw:
+              raise SystemExit("ERROR: Missing GitHub Secret RCLONE_CONF!")
+
+          conf_dir = Path.home() / ".config" / "rclone"
+          conf_dir.mkdir(parents=True, exist_ok=True)
+          conf_path = conf_dir / "rclone.conf"
+          conf_path.write_text(conf_raw + "\n", encoding="utf-8")
+
+          cp = configparser.ConfigParser(interpolation=None)
+          cp.read(conf_path, encoding="utf-8")
+          sections = cp.sections()
+          if not sections:
+              raise SystemExit("ERROR: RCLONE_CONF has no valid remote sections.")
+          if "gdrive" not in cp:
+              cp["gdrive"] = dict(cp[sections[0]])
+              with conf_path.open("w", encoding="utf-8") as f:
+                  cp.write(f)
+          os.chmod(conf_path, 0o600)
+
+          folder_id = (
+              os.environ.get("INPUT_FOLDER_ID", "").strip()
+              or os.environ.get("VAR_FOLDER_ID", "").strip()
+              or os.environ.get("SECRET_FOLDER_ID", "").strip()
+          )
+          if not folder_id:
+              raise SystemExit("ERROR: Missing CARTON_FOLDER_ID!")
+          print(f"::add-mask::{folder_id}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as envf:
+              envf.write(f"CARTON_FOLDER_ID={folder_id}\n")
+          print("Configured rclone remote 'gdrive:' cleanly.")
+          EOF
+
+      - name: Sync Storyboard, Voice WAVs, Share_Core Pictures & Share_SFX_Cartoon
+        env:
+          EP: ${{ github.event.inputs.episode_name }}
+        run: |
+          WORK="/tmp/carton_work"
+          mkdir -p "${WORK}/${EP}" \
+                   "${WORK}/Share_Core/pictures" \
+                   "${WORK}/Share_SFX_Cartoon"
+
+          # Sync episode storyboard, voice WAVs, and episode art (NO need to download 800MB MP4!)
+          rclone copy "gdrive:${EP}" "${WORK}/${EP}" \
+            --drive-root-folder-id="${CARTON_FOLDER_ID}" \
+            --exclude "output/**" --exclude "output_v7/**" --exclude "Shorts/**" --exclude "*.mp4" \
+            --include "*.json" --include "*.wav" --include "*.mp3" --include "*.png" --include "*.jpg" --include "*.jpeg" \
+            --transfers=12 --retries=5 --retries-sleep=5s --stats=0
+
+          # If versioned folder (e.g., Ep01_Bach_Dang_938_v7) shares voice/assets with base folder, sync base folder too
+          BASE_EP=$(echo "${EP}" | sed -E 's/_v[0-9]+$//')
+          if [ "$BASE_EP" != "$EP" ]; then
+            mkdir -p "${WORK}/${BASE_EP}"
+            rclone copy "gdrive:${BASE_EP}" "${WORK}/${BASE_EP}" \
+              --drive-root-folder-id="${CARTON_FOLDER_ID}" \
+              --exclude "output/**" --exclude "output_v7/**" --exclude "Shorts/**" --exclude "*.mp4" \
+              --include "*.wav" --include "*.mp3" --include "*.png" --include "*.jpg" --include "*.jpeg" \
+              --transfers=12 --retries=5 --retries-sleep=5s --stats=0 || true
+          fi
+
+          rclone copy "gdrive:Share_Core/pictures" "${WORK}/Share_Core/pictures" \
+            --drive-root-folder-id="${CARTON_FOLDER_ID}" \
+            --include "*.png" --include "*.jpg" --include "*.jpeg" \
+            --transfers=12 --retries=5 --retries-sleep=5s --stats=0 || true
+
+          rclone copy "gdrive:Share_SFX_Cartoon" "${WORK}/Share_SFX_Cartoon" \
+            --drive-root-folder-id="${CARTON_FOLDER_ID}" \
+            --include "*.wav" --include "*.mp3" \
+            --transfers=12 --retries=5 --retries-sleep=5s --stats=0 || true
+
+          echo "Synced native assets for ${EP} cleanly."
+
+      - name: Render Native 9:16 Shorts (720x1280 Vector -> 1080x1920 Lanczos)
+        env:
+          CARTON_DIR: /tmp/carton_work
+          EP_NAME: ${{ github.event.inputs.episode_name }}
+          ONLY_SCENES: ${{ github.event.inputs.scene_ids }}
+          MAX_DUR_S: ${{ github.event.inputs.max_dur_s || '56' }}
+          QC_ONLY: ${{ github.event.inputs.qc_only == 'true' && '1' || '0' }}
+          CI_HEADLESS: "1"
+        run: |
+          python3 tools/su_viet_cartoon_native_shorts.py
+
+      - name: Upload Native 9:16 Shorts & QC Sheet to Google Drive
+        env:
+          EP: ${{ github.event.inputs.episode_name }}
+        run: |
+          rclone copy "/tmp/carton_work/${EP}/output/Shorts_9x16_Native" "gdrive:${EP}/output/Shorts_9x16_Native" \
+            --drive-root-folder-id="${CARTON_FOLDER_ID}" \
+            --transfers=4 --retries=5 --retries-sleep=5s --stats=0
+
+      - name: Upload Native 9:16 QC Contact Sheet as GitHub Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-shorts-qc-${{ github.event.inputs.episode_name }}
+          path: /tmp/carton_work/${{ github.event.inputs.episode_name }}/output/Shorts_9x16_Native/Shorts_Native_9x16_QC.jpg
+          if-no-files-found: warn
