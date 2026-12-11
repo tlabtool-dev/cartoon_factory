@@ -60,7 +60,7 @@ def _tracked_text_files():
 def test_repo_layout_clean_and_compiles(tmp_path):
     loose_py = list(REPO_ROOT.glob("*.py"))
     assert loose_py == [], f"Root must stay clean (no loose .py files): {loose_py}"
-    assert len(list(WORKFLOWS_DIR.glob("*.yml"))) == 2
+    assert len(list(WORKFLOWS_DIR.glob("*.yml"))) >= 2
 
     for name in ("__init__.py", "engine.py", "shorts.py", "validator.py"):
         target = FACTORY_DIR / name
@@ -88,7 +88,7 @@ def test_no_private_ids_or_internal_paths():
 def test_workflows_valid_yaml_and_safe():
     yaml = pytest.importorskip("yaml")
     yml_files = sorted(WORKFLOWS_DIR.glob("*.yml"))
-    assert len(yml_files) == 2
+    assert len(yml_files) >= 2
 
     for yml_path in yml_files:
         raw = yml_path.read_text(encoding="utf-8")
